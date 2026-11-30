@@ -9,6 +9,16 @@
 // its implementation is not available here. No direct SHA data force is added.
 // Expected data never comes from DLM or the SHA monitor.
 // ============================================================================
++SHA_TC=3
++SHA_WR_NUM=-1
++SPI_READ_NUM=-1
++SPI_READ_MINUS_ONE=0
++SPI_RMW=0
++SPI_SPEED=5
++DLM_ALIGN=1
++SPI_PRESET_EACH=1
++SHA_WAIT_NS=1000
+
 class spi_fast_read_sha3_384_test extends host_mcu_spi_base_test;
     `uvm_component_utils(spi_fast_read_sha3_384_test)
 
