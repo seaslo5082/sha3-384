@@ -1,0 +1,47 @@
+host_if host_vif();
+
+`define HOST_STRAP_APR system.i_NT71801.i01_grp_tcon.i1_apr_top
+`define HOST_STRAP_REG `HOST_STRAP_APR.i00_digital_reg_1
+
+assign host_vif.clk    = STRAP_CLK_FROM_RTL;
+assign host_vif.rstn   = STRAP_RSTN_FROM_RTL;
+assign host_vif.enable = 1'b1;
+
+assign host_vif.pre_latch_io_d_rp =
+    `HOST_STRAP_APR.i00_tst_mode_non_scan.pre_latch_io_d_rp;
+
+assign host_vif.strap_id[8] = `HOST_STRAP_REG.latch_from_gpio14;
+assign host_vif.strap_id[7] = `HOST_STRAP_REG.latch_from_gpio10;
+assign host_vif.strap_id[6] = `HOST_STRAP_REG.latch_from_gpio4;
+assign host_vif.strap_id[5] = `HOST_STRAP_REG.latch_from_gpio6;
+assign host_vif.strap_id[4] = `HOST_STRAP_REG.latch_from_uart_rx;
+assign host_vif.strap_id[3] = `HOST_STRAP_REG.latch_from_gpio5;
+assign host_vif.strap_id[2] = `HOST_STRAP_REG.latch_from_uart_tx;
+assign host_vif.strap_id[1] = `HOST_STRAP_REG.latch_from_gpio15;
+assign host_vif.strap_id[0] = `HOST_STRAP_REG.latch_from_gpio16;
+
+`undef HOST_STRAP_REG
+`undef HOST_STRAP_APR
+
+logic       clk;
+logic       rstn;
+logic       enable;
+logic       pre_latch_io_d_rp;
+logic [8:0] strap_id;
+
+property p_strap_id_hold_after_latch;
+    logic [8:0] latched_id;
+
+    @(posedge clk) disable iff (!rstn || !enable)
+        ($rose(pre_latch_io_d_rp) ##1 (1'b1, latched_id = strap_id))
+        |-> always (strap_id == latched_id);
+endproperty
+
+a_strap_id_hold_after_latch:
+    assert property (p_strap_id_hold_after_latch)
+    else $error("HOST strap_id changed after latch or contains X/Z. strap_id=0x%03h",
+                $sampled(strap_id));
+
+c_strap_latch_seen:
+    cover property (@(posedge clk) disable iff (!rstn || !enable)
+                    $rose(pre_latch_io_d_rp));
