@@ -1,47 +1,735 @@
-host_if host_vif();
+// [NEW] Page Program boundary and wrap-around checker
+virtual task ab_verify_pp_wrap(
+    input logic [23:0] addr,
+    input byte data[$],
+    input bit blocked
+);
+    logic [23:0] page_base, check_addr;
+    logic [7:0] expected;
+    logic [7:0] actual[];
 
-`define HOST_STRAP_APR system.i_NT71801.i01_grp_tcon.i1_apr_top
-`define HOST_STRAP_REG `HOST_STRAP_APR.i00_digital_reg_1
+    // Get the 256-byte page base address.
+    page_base = {addr[23:8], 8'h00};
 
-assign host_vif.clk    = STRAP_CLK_FROM_RTL;
-assign host_vif.rstn   = STRAP_RSTN_FROM_RTL;
-assign host_vif.enable = 1'b1;
+    // Check all programmed bytes with page wrap-around.
+    for (int i=0; i<data.size(); i++) begin
 
-assign host_vif.pre_latch_io_d_rp =
-    `HOST_STRAP_APR.i00_tst_mode_non_scan.pre_latch_io_d_rp;
+        check_addr = page_base + ((int'(addr[7:0]) + i) % 256);
 
-assign host_vif.strap_id[8] = `HOST_STRAP_REG.latch_from_gpio14;
-assign host_vif.strap_id[7] = `HOST_STRAP_REG.latch_from_gpio10;
-assign host_vif.strap_id[6] = `HOST_STRAP_REG.latch_from_gpio4;
-assign host_vif.strap_id[5] = `HOST_STRAP_REG.latch_from_gpio6;
-assign host_vif.strap_id[4] = `HOST_STRAP_REG.latch_from_uart_rx;
-assign host_vif.strap_id[3] = `HOST_STRAP_REG.latch_from_gpio5;
-assign host_vif.strap_id[2] = `HOST_STRAP_REG.latch_from_uart_tx;
-assign host_vif.strap_id[1] = `HOST_STRAP_REG.latch_from_gpio15;
-assign host_vif.strap_id[0] = `HOST_STRAP_REG.latch_from_gpio16;
+        expected = blocked ? 8'hFF : data[i];
 
-`undef HOST_STRAP_REG
-`undef HOST_STRAP_APR
+        flash_backdoor_read(check_addr, 1, actual);
 
-logic       clk;
-logic       rstn;
-logic       enable;
-logic       pre_latch_io_d_rp;
-logic [8:0] strap_id;
+        if (actual.size() != 1)
+            `uvm_fatal("AB_PP_WRAP", "Backdoor size mismatch")
 
-property p_strap_id_hold_after_latch;
-    logic [8:0] latched_id;
+        if (actual[0] !== expected)
+            `uvm_error("AB_PP_WRAP", $sformatf("addr=%06h exp=%02h got=%02h blocked=%0b", check_addr, expected, actual[0], blocked))
+        else
+            `uvm_info("AB_PP_WRAP", $sformatf("PASS addr=%06h exp=%02h got=%02h", check_addr, expected, actual[0]), UVM_LOW)
+    end
 
-    @(posedge clk) disable iff (!rstn || !enable)
-        ($rose(pre_latch_io_d_rp) ##1 (1'b1, latched_id = strap_id))
-        |-> always (strap_id == latched_id);
-endproperty
+    // Check that wrapped data does not enter the next page.
+    for (int i=0; i<data.size(); i++) begin
+        if ((int'(addr[7:0]) + i) >= 256) begin
 
-a_strap_id_hold_after_latch:
-    assert property (p_strap_id_hold_after_latch)
-    else $error("HOST strap_id changed after latch or contains X/Z. strap_id=0x%03h",
-                $sampled(strap_id));
+            check_addr = addr + i;
 
-c_strap_latch_seen:
-    cover property (@(posedge clk) disable iff (!rstn || !enable)
-                    $rose(pre_latch_io_d_rp));
+            flash_backdoor_read(check_addr, 1, actual);
+
+            if (actual.size() != 1)
+                `uvm_fatal("AB_PP_WRAP", "Backdoor size mismatch")
+
+            if (actual[0] !== 8'hFF)
+                `uvm_error("AB_PP_WRAP", $sformatf("Unexpected next-page write addr=%06h exp=FF got=%02h", check_addr, actual[0]))
+            else
+                `uvm_info("AB_PP_WRAP", $sformatf("Next-page check PASS addr=%06h", check_addr), UVM_LOW)
+        end
+    end
+
+endtask
+
+
+// [NEW] Page Program boundary protection test
+virtual task ab_test_pp_boundary(
+    input logic [23:0] addr,
+    input bit blocked,
+    input bit debug_en,
+    input logic [3:0] exp_irq
+);
+    byte data[$];
+
+    `uvm_info(get_type_name(), $sformatf("ab_test_pp_boundary addr=%06h blocked=%0b debug_en=%0b exp_irq=%0h", addr, blocked, debug_en, exp_irq), UVM_LOW)
+
+    // Initialize Flash and golden memory.
+    initial_flash_data();
+    initial_golden_flash();
+
+    // Keep the original 8-byte PP pattern.
+    for (int i=0; i<AB_PP_LEN; i++) begin
+        data.push_back(byte'(1+(i%200)));
+    end
+
+    force_eff_mcu_debug_en(debug_en);
+    #2us;
+
+    // Clear and verify IRQ before issuing PP.
+    ab_irq_clear("PP_BOUNDARY BEFORE");
+    ab_irq_check(4'h0, "PP_BOUNDARY CLEAR CHECK");
+
+    // Verify erased baseline before PP.
+    ab_verify_pp_wrap(addr, data, 1'b1);
+
+    ab_command(CMD_WREN);
+    #10us;
+
+    // WREN should not generate a protection IRQ.
+    ab_irq_check(4'h0, "PP_BOUNDARY WREN");
+
+    // Send original Page Program command.
+    ab_command(CMD_PP, addr);
+    #100us;
+
+    // Check actual Flash data with wrap-around.
+    ab_verify_pp_wrap(addr, data, blocked);
+
+    // Check protection IRQ.
+    ab_irq_check(exp_irq, "PP_BOUNDARY AFTER");
+
+    // Verify IRQ can be cleared.
+    ab_irq_clear("PP_BOUNDARY AFTER");
+    ab_irq_check(4'h0, "PP_BOUNDARY CLEAR AFTER");
+
+    release_eff_mcu_debug_en();
+
+    `uvm_info(get_type_name(), $sformatf("ab_test_pp_boundary done addr=%06h", addr), UVM_LOW)
+
+endtask
+
+//======================================================================
+// [NEW] TC7: Page Program boundary and page wrap-around protection
+//
+// PART1: 0x23000 ~ 0x3FFFF
+// PROT_EN = 0010
+// DEBUG_EN = 0
+// PP length = 8 bytes
+//======================================================================
+
+7: begin
+
+    `uvm_info(get_type_name(), "=== TC7: PP boundary and page wrap-around protection ===", UVM_LOW)
+
+    force_nvm_protect(
+        .prot_en(4'b0010),
+        .part_start0(20'h00023),
+        .part_start1(ab_part_start[1]),
+        .part_start2(ab_part_start[2])
+    );
+    #2us;
+
+    // TC7-1: Last 8 bytes before protected partition.
+    // 0x22FF8 ~ 0x22FFF
+    ab_test_pp_boundary(.addr(24'h022FF8), .blocked(0), .debug_en(0), .exp_irq(4'h0));
+
+    // TC7-2: First 8 bytes of protected partition.
+    // 0x23000 ~ 0x23007
+    ab_test_pp_boundary(.addr(24'h023000), .blocked(1), .debug_en(0), .exp_irq(4'h2));
+
+    // TC7-3: Normal PP inside protected partition.
+    // 0x23008 ~ 0x2300F
+    ab_test_pp_boundary(.addr(24'h023008), .blocked(1), .debug_en(0), .exp_irq(4'h2));
+
+    // TC7-4: Unprotected page wrap-around.
+    // 0x22FFC ~ 0x22FFF -> 0x22F00 ~ 0x22F03
+    ab_test_pp_boundary(.addr(24'h022FFC), .blocked(0), .debug_en(0), .exp_irq(4'h0));
+
+    // TC7-5: Protected page wrap-around.
+    // 0x23FFC ~ 0x23FFF -> 0x23F00 ~ 0x23F03
+    ab_test_pp_boundary(.addr(24'h023FFC), .blocked(1), .debug_en(0), .exp_irq(4'h2));
+
+    // TC7-6: Last protected page wrap-around.
+    // 0x3FFFC ~ 0x3FFFF -> 0x3FF00 ~ 0x3FF03
+    ab_test_pp_boundary(.addr(24'h03FFFC), .blocked(1), .debug_en(0), .exp_irq(4'h2));
+
+    // TC7-7: First 8 bytes outside protected partition.
+    // 0x40000 ~ 0x40007
+    ab_test_pp_boundary(.addr(24'h040000), .blocked(0), .debug_en(0), .exp_irq(4'h0));
+
+    release_nvm_protect();
+
+end
+
+// Replace the existing task inside host_arbiter_base_test.
+// Keep the LUT clock force in the caller around the parallel workers.
+virtual task run_spi_flash_fast_read_reload_buf_test(
+    input bit stress_en = 0,
+    input int unsigned repeat_count = 100,
+    input logic [2:0] spi_spd = 3,
+    input time transfer_timeout = 1ms,
+    input int unsigned byte_count = 15,
+    input int reload_end_value = -1,
+    input int read_mode = -1  // -1: random, 0: single, 1: dual
+);
+    logic [31:0] target_addr;
+    logic [15:0] buf_start_addr, buf_end_addr;
+    int unsigned loops;
+    bit use_dual;
+    string stage;
+
+    if (byte_count < 1 || byte_count > 15)
+        `uvm_fatal("RELOAD_CFG", "byte_count must be 1..15 for this arbiter map")
+    if (reload_end_value < -1 || reload_end_value > 65535)
+        `uvm_fatal("RELOAD_CFG", "reload_end_value must be -1 or 0..65535")
+    if (transfer_timeout == 0 || $isunknown(spi_spd))
+        `uvm_fatal("RELOAD_CFG", "Invalid timeout or SPI speed")
+    if (!(read_mode inside {-1, 0, 1}))
+        `uvm_fatal("RELOAD_CFG", "read_mode must be -1, 0 or 1")
+
+    loops = arb_iterations(stress_en, repeat_count);
+    target_addr = m_host_top_cfg.tcon_reg_addr_st + 32'h21;
+    buf_start_addr = target_addr[15:0];
+    buf_end_addr = (reload_end_value == -1) ? 16'(byte_count) : 16'(reload_end_value);
+
+    for (int unsigned iter = 0; iter < loops; iter++) begin
+        use_dual = (read_mode == -1) ? ($urandom_range(1, 0) == 1) : (read_mode == 1);
+        stage = "setup";
+        `uvm_info("RELOAD", $sformatf("iter=%0d/%0d mode=%s spi_spd=%0d target=%08h bytes=%0d", iter + 1, loops, use_dual ? "DUAL" : "SINGLE", spi_spd, target_addr, byte_count), UVM_LOW)
+        fork
+            begin
+                fork
+                    begin
+                        mcu_set_spi_spd(spi_spd);
+                        #2us;
+                        if (use_dual) begin
+                            mcu_reg_wr(m_host_top_cfg.host_reg_page_addr + 8'h45, 8'h31, 8'hF2);
+                            #2us;
+                        end
+                        force_flash_data_with_mcu(24'h0, target_addr, 14'(byte_count));
+                        stage = "flash_to_reload_buffer";
+                        if (use_dual)
+                            mcu_spi_fast_read_dual(16'(byte_count), 24'h0, 32'h0, 3'b011);
+                        else
+                            mcu_spi_fast_read(16'(byte_count), 24'h0, 32'h0, 3'b011);
+                        #(3000 * 5);
+
+                        stage = "program_reload_ranges";
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF4, buf_start_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF5, buf_start_addr[7:0]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF6, buf_end_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF7, buf_end_addr[7:0]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE2, buf_start_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE3, buf_start_addr[7:0]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE6, buf_end_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE7, buf_end_addr[7:0]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE4, buf_start_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE5, buf_start_addr[7:0]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE8, buf_end_addr[15:8]);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_2, 8'hE9, buf_end_addr[7:0]);
+
+                        stage = "trigger_reload";
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF8, 8'h20);
+                        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'hF8, 8'hA0);
+                        stage = "wait_reload_done";
+                        wait (`MCU_APR.i_mcu_out_sel.reg_f0f8_reg[6] === 1'b1);
+
+                        stage = "compare_tcon";
+                        mcu_rom_update_tcon_mask(target_addr, target_addr, 14'(byte_count));
+                        mcu_read_data_compare(target_addr, 14'(byte_count));
+                    end
+                    begin
+                        #(transfer_timeout);
+                        `uvm_fatal("RELOAD_TIMEOUT", $sformatf("iter=%0d mode=%s stage=%s target=%08h bytes=%0d", iter + 1, use_dual ? "DUAL" : "SINGLE", stage, target_addr, byte_count))
+                    end
+                join_any
+                disable fork;
+            end
+        join
+    end
+endtask
+
+
+`ifndef PBUS_DRIVER_SV
+`define PBUS_DRIVER_SV
+
+class pbus_driver extends uvm_driver #(pbus_sequence_item);
+    `uvm_component_utils(pbus_driver)
+
+    virtual pbus_uvm_if vif;
+    int pbus_cycle;
+
+`ifdef FAST_PBUS
+    localparam int DD_WRITE_STROBE_CYCLES = 3;
+`else
+    localparam int DD_WRITE_STROBE_CYCLES = 7;
+`endif
+
+    function new(string name = "pbus_driver", uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        pbus_cycle = 11;
+        if (!uvm_config_db#(virtual pbus_uvm_if)::get(this, "", "vif", vif)) begin
+            `uvm_fatal(get_type_name(), "PBUS vif is not set")
+        end
+    endfunction
+
+    task reset_signals();
+        vif.drv_cb.to_ahb_acc <= 1'b0;
+        forever begin
+            @(negedge vif.rstn);
+            vif.drv_cb.to_ale     <= 1'b0;
+            vif.drv_cb.to_we      <= 1'b0;
+            vif.drv_cb.to_rd      <= 1'b0;
+            vif.drv_cb.to_ad      <= 8'h00;
+            vif.drv_cb.en_ad      <= 1'b0;
+            vif.drv_cb.to_ahb_acc <= 1'b0;
+        end
+    endtask
+
+    task run_phase(uvm_phase phase);
+        fork
+            reset_signals();
+            drive_transaction();
+        join
+    endtask
+
+    task drive_transaction();
+        @(posedge vif.rstn);
+        forever begin
+            seq_item_port.get_next_item(req);
+
+            if (vif.pbus_mode) begin
+                vif.uvc_driving  <= 1'b1;
+                vif.drv_cb.en_ad <= 1'b1;
+
+                if (req.amba_word_mode) begin
+                    if (req.rw == PBUS_READ)
+                        amba_page_read(req.adr[31:8], req.adr[7:0], req.word_data);
+                    else if (req.rw == PBUS_WRITE)
+                        amba_page_write(req.adr[31:8], req.adr[7:0], req.word_data);
+                end else begin
+                    if (!req.addr_32bit_mode) begin
+                        page_info(req.adr[15:8]);
+                    end else begin
+                        page_info(req.adr[31:24]);
+                        page_info(req.adr[23:16]);
+                        page_info(req.adr[15:8]);
+                    end
+
+                    if (req.rw == PBUS_READ)
+                        pb_read(req.adr[7:0]);
+                    else if (req.rw == PBUS_WRITE)
+                        pb_write(req.adr[7:0]);
+                end
+
+                vif.uvc_driving  <= 1'b0;
+                vif.drv_cb.en_ad <= 1'b0;
+            end else begin
+                `uvm_error("e:PBUS_DRV", "Send PBUS transaction but not in PBUS mode")
+            end
+
+            seq_item_port.item_done();
+        end
+    endtask
+
+    task page_info(input logic [7:0] page, input int ale_cycles = 0);
+        vif.drv_cb.to_ale <= 1'b0;
+        vif.drv_cb.to_we  <= 1'b0;
+        vif.drv_cb.to_ad  <= page;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b1;
+        vif.drv_cb.to_we  <= 1'b1;
+        vif.drv_cb.to_rd  <= 1'b1;
+        repeat (ale_cycles == 0 ? pbus_cycle : ale_cycles) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b0;
+        vif.drv_cb.to_we  <= 1'b0;
+        vif.drv_cb.to_rd  <= 1'b0;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+    endtask
+
+    task pb_read(input logic [7:0] address);
+        vif.drv_cb.to_ale <= 1'b0;
+        vif.drv_cb.to_we  <= 1'b0;
+        vif.drv_cb.to_ad  <= address;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b1;
+        repeat (pbus_cycle) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b0;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_rd <= 1'b1;
+        vif.drv_cb.en_ad <= 1'b0;
+        repeat (4) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+        repeat (30) @(posedge vif.clk);
+        vif.drv_cb.to_rd <= 1'b0;
+        req.dat = vif.drv_cb.from_ad;
+        repeat (3) @(posedge vif.clk);
+        vif.drv_cb.en_ad <= 1'b1;
+        repeat (1) @(posedge vif.clk);
+        repeat (4) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+    endtask
+
+    task pb_write(input logic [7:0] address,
+                  input logic [7:0] word_byte_data = 8'h00,
+                  input int strobe_cycles = 0);
+        logic [7:0] data;
+
+        vif.drv_cb.to_ale <= 1'b0;
+        vif.drv_cb.to_we  <= 1'b0;
+        vif.drv_cb.to_ad  <= address;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b1;
+        repeat (strobe_cycles == 0 ? pbus_cycle : strobe_cycles) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b0;
+        repeat (2) @(posedge vif.clk);
+        data = (strobe_cycles == 0) ? req.dat : word_byte_data;
+        vif.drv_cb.to_ad <= data;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_we <= 1'b1;
+        repeat (strobe_cycles == 0 ? pbus_cycle : strobe_cycles) @(posedge vif.clk);
+        vif.drv_cb.to_we <= 1'b0;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+    endtask
+
+    task amba_page_info(input logic [23:0] page);
+        vif.drv_cb.to_ahb_acc <= 1'b1;
+        page_info(page[23:16], 7);
+        page_info(page[15:8], 7);
+        page_info(page[7:0], 7);
+        vif.drv_cb.to_ahb_acc <= 1'b0;
+    endtask
+
+    task amba_page_write(input logic [23:0] page, input logic [7:0] address,
+                         input logic [31:0] data);
+        amba_page_info(page);
+        amba_pb_write(address, data);
+    endtask
+
+    task amba_pb_write(input logic [7:0] address, input logic [31:0] data);
+        vif.drv_cb.to_ahb_acc <= 1'b1;
+        for (int i = 0; i < 4; i++)
+            pb_write({address[7:2], i[1:0]}, data[8*i +: 8], DD_WRITE_STROBE_CYCLES);
+        vif.drv_cb.to_ahb_acc <= 1'b0;
+    endtask
+
+    task amba_page_read(input logic [23:0] page, input logic [7:0] address,
+                        output logic [31:0] data);
+        amba_page_info(page);
+        amba_pb_read(address, data);
+    endtask
+
+    task amba_pb_read(input logic [7:0] address, output logic [31:0] data);
+        logic [7:0] byte_data;
+
+        vif.drv_cb.to_ahb_acc <= 1'b1;
+        for (int i = 0; i < 4; i++) begin
+            amba_read_byte({address[7:2], i[1:0]}, byte_data);
+            data[8*i +: 8] = byte_data;
+        end
+        vif.drv_cb.to_ahb_acc <= 1'b0;
+    endtask
+
+    task amba_read_byte(input logic [7:0] address, output logic [7:0] data);
+        vif.drv_cb.en_ad  <= 1'b1;
+        vif.drv_cb.to_ale <= 1'b0;
+        vif.drv_cb.to_we  <= 1'b0;
+        vif.drv_cb.to_ad  <= address;
+        repeat (2) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b1;
+        repeat (7) @(posedge vif.clk);
+        vif.drv_cb.to_ale <= 1'b0;
+        repeat (2) @(posedge vif.clk);
+
+        vif.drv_cb.to_rd <= 1'b1;
+        vif.drv_cb.en_ad <= 1'b0;
+        repeat (4) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+        #1ns;
+        repeat (16) @(posedge vif.clk);
+        data = vif.from_ad;
+        vif.drv_cb.to_rd <= 1'b0;
+
+        repeat (3) @(posedge vif.clk);
+        #1ns;
+        repeat (1) @(posedge vif.clk);
+        #1ns;
+        repeat (4) @(posedge vif.clk);
+        vif.drv_cb.to_ad <= 8'h00;
+    endtask
+endclass
+
+`endif
+
+
+`ifndef PBUS_MONITOR_SV
+`define PBUS_MONITOR_SV
+
+class pbus_monitor extends uvm_monitor;
+    `uvm_component_utils(pbus_monitor)
+
+    virtual pbus_uvm_if vif;
+    uvm_analysis_port #(pbus_sequence_item) analysis_port;
+    pbus_sequence_item p_item;
+
+    localparam logic [2:0] PAGE_CMD = 3'b111;
+    localparam logic [2:0] REG_CMD  = 3'b100;
+    localparam logic [2:0] WR_CMD   = 3'b010;
+    localparam logic [2:0] RD_CMD   = 3'b001;
+    localparam int BYTE_READ_SAMPLE_CYCLES = 25;
+
+    logic [23:0] page_shift;
+    logic [23:0] latched_page;
+    logic [31:0] byte_addr;
+    int page_bytes;
+    int word_bytes;
+    bit page_is_32bit;
+    bit byte_pending;
+    bit word_mode;
+    bit word_bad;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        analysis_port = new("analysis_port", this);
+        if (!uvm_config_db#(virtual pbus_uvm_if)::get(this, "", "vif", vif)) begin
+            `uvm_fatal(get_type_name(), "PBUS vif is not set")
+        end
+    endfunction
+
+    function void clear_transfer();
+        page_shift   = '0;
+        page_bytes   = 0;
+        word_bytes   = 0;
+        byte_pending = 0;
+        word_bad     = 0;
+        p_item       = null;
+    endfunction
+
+    function void publish_byte(input bit is_read, input logic [7:0] data);
+        if (!byte_pending) begin
+            `uvm_error(get_type_name(), "PBUS data phase without a register address")
+            return;
+        end
+        byte_pending = 0;
+
+        if (!word_mode) begin
+            p_item = new();
+            p_item.adr = byte_addr;
+            p_item.addr_32bit_mode = page_is_32bit;
+            p_item.rw = is_read ? PBUS_READ : PBUS_WRITE;
+            p_item.dat = data;
+            analysis_port.write(p_item);
+            return;
+        end
+
+        if (word_bytes == 0) begin
+            p_item = new();
+            p_item.adr = {byte_addr[31:2], 2'b00};
+            p_item.addr_32bit_mode = 1;
+            p_item.amba_word_mode = 1;
+            p_item.rw = is_read ? PBUS_READ : PBUS_WRITE;
+        end
+
+        if ($isunknown(byte_addr) ||
+            byte_addr !== (p_item.adr + word_bytes) ||
+            p_item.rw != (is_read ? PBUS_READ : PBUS_WRITE)) begin
+            word_bad = 1;
+            `uvm_error(get_type_name(), $sformatf(
+                "Invalid AMBA byte %0d at 0x%08h for word 0x%08h",
+                word_bytes, byte_addr, p_item.adr))
+        end
+
+        p_item.word_data[8*word_bytes +: 8] = data;
+        word_bytes++;
+        if (word_bytes == 4) begin
+            if (!word_bad)
+                analysis_port.write(p_item);
+            clear_transfer();
+        end
+    endfunction
+
+    task run_phase(uvm_phase phase);
+        logic [2:0] cmd, prev_cmd;
+        logic [7:0] last_read_data;
+        bit ahb_acc, prev_ahb_acc;
+        int phase_cycles;
+
+        super.run_phase(phase);
+        clear_transfer();
+        latched_page = '0;
+        page_is_32bit = 0;
+        prev_cmd = '0;
+        prev_ahb_acc = 0;
+        phase_cycles = 0;
+
+        forever begin
+            @(vif.mon_cb);
+            if (vif.rstn !== 1'b1) begin
+                clear_transfer();
+                latched_page = '0;
+                page_is_32bit = 0;
+                prev_cmd = '0;
+                prev_ahb_acc = 0;
+                phase_cycles = 0;
+                continue;
+            end
+
+            ahb_acc = (vif.mon_cb.to_ahb_acc === 1'b1);
+            cmd = {vif.mon_cb.to_ale, vif.mon_cb.to_we, vif.mon_cb.to_rd};
+
+            if (prev_cmd == RD_CMD && cmd !== RD_CMD && word_mode && byte_pending)
+                publish_byte(1, last_read_data);
+
+            if (prev_ahb_acc && !ahb_acc) begin
+                if (page_bytes != 0 || word_bytes != 0 || byte_pending)
+                    `uvm_error(get_type_name(), "Incomplete PBUS AMBA word transfer")
+                clear_transfer();
+            end
+
+            if (cmd !== prev_cmd) begin
+                phase_cycles = 0;
+                case (cmd)
+                    PAGE_CMD: begin
+                        page_shift = {page_shift[15:0], vif.mon_cb.to_ad};
+                        page_bytes++;
+                    end
+                    REG_CMD: begin
+                        word_mode = ahb_acc;
+                        if (word_mode) begin
+                            if (page_bytes != 3) begin
+                                word_bad = 1;
+                                `uvm_error(get_type_name(), $sformatf(
+                                    "AMBA word expected 3 page bytes, got %0d", page_bytes))
+                            end
+                            byte_addr = {page_shift, vif.mon_cb.to_ad};
+                        end else begin
+                            if (page_bytes != 0) begin
+                                latched_page = page_shift;
+                                page_is_32bit = (page_bytes == 3);
+                                page_shift = '0;
+                                page_bytes = 0;
+                            end
+                            byte_addr = {latched_page, vif.mon_cb.to_ad};
+                        end
+                        byte_pending = 1;
+                    end
+                    WR_CMD: publish_byte(0, vif.mon_cb.to_ad);
+                    default: begin end
+                endcase
+            end else begin
+                phase_cycles++;
+            end
+
+            if (cmd == RD_CMD) begin
+                last_read_data = vif.mon_cb.from_ad;
+                if (!word_mode && phase_cycles == BYTE_READ_SAMPLE_CYCLES)
+                    publish_byte(1, last_read_data);
+            end
+
+            prev_cmd = cmd;
+            prev_ahb_acc = ahb_acc;
+        end
+    endtask
+endclass
+
+`endif
+
+`ifndef PBUS_SCB_SV
+`define PBUS_SCB_SV
+
+class pbus_scb extends uvm_scoreboard;
+    `uvm_component_utils(pbus_scb)
+
+    logic [31:0] reg_addr;
+    logic [7:0] rdata, wdata;
+    chip_pkg::chip_reg_model reg_model;
+    logic [31:0] maskdata;
+
+    uvm_analysis_imp #(pbus_sequence_item, pbus_scb) scb_analysis_export;
+    bit scb_error = 0;
+    bit scb_compare = 1;
+
+    function new(string name = "pbus_scb", uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        scb_analysis_export = new("scb_analysis_export", this);
+        if (!uvm_config_db#(chip_pkg::chip_reg_model)::get(this, "", "reg_model", reg_model)) begin
+            `uvm_fatal("f:PBUS_SCB", {"Fail to get chip_reg_model in ", get_full_name()})
+        end
+    endfunction
+
+    virtual function void write(pbus_sequence_item p_item);
+        int byte_count;
+        logic [7:0] byte_data;
+
+        if ($isunknown(p_item.adr) ||
+            (p_item.amba_word_mode && p_item.adr[1:0] != 2'b00)) begin
+            scb_error = 1;
+            `uvm_error(get_type_name(), $sformatf("Invalid PBUS address 0x%08h", p_item.adr))
+            return;
+        end
+
+        byte_count = p_item.amba_word_mode ? 4 : 1;
+        for (int i = 0; i < byte_count; i++) begin
+            reg_addr = p_item.adr + i;
+            byte_data = p_item.amba_word_mode ? p_item.word_data[8*i +: 8] : p_item.dat;
+            if (p_item.rw == PBUS_WRITE) begin
+                reg_model.full_rom[reg_addr] = byte_data;
+            end else if (p_item.rw == PBUS_READ) begin
+                rdata = byte_data;
+                maskdata = '0;
+                maskdata[7:0] = reg_model.full_mask[reg_addr];
+                if (scb_compare) begin
+                    wdata = reg_model.full_rom[reg_addr];
+                    if (((wdata | maskdata[7:0]) == (rdata | maskdata[7:0])) !== 1'b1) begin
+                        scb_error = 1;
+                        `uvm_error(get_type_name(), $sformatf(
+                            "Read data mismatch at addr 0x%08h. Expected 0x%02h, actual 0x%02h, mask 0x%02h",
+                            reg_addr, wdata, rdata, maskdata[7:0]))
+                    end
+                end
+            end
+        end
+    endfunction
+endclass
+
+`endif
+
+virtual task pbus_reg_wr_word(input logic [31:0] addr,
+                              input logic [31:0] data);
+    pbus_write_word_seq wr_seq;
+
+    if (!m_chip_cfg.in_pbusmode)
+        `uvm_fatal("PBUS_MODE", "PBUS word write requires PBUS mode")
+
+    wr_seq = pbus_write_word_seq::type_id::create("wr_seq");
+    wr_seq.page = addr[31:8];
+    wr_seq.addr = addr[7:0];
+    wr_seq.data = data;
+    wr_seq.start(m_chip_env.vsqr.pbus_sqr);
+endtask
+
+virtual task pbus_reg_rd_word(input logic [31:0] addr,
+                              output logic [31:0] data);
+    pbus_read_word_seq rd_seq;
+
+    if (!m_chip_cfg.in_pbusmode)
+        `uvm_fatal("PBUS_MODE", "PBUS word read requires PBUS mode")
+
+    rd_seq = pbus_read_word_seq::type_id::create("rd_seq");
+    rd_seq.page = addr[31:8];
+    rd_seq.addr = addr[7:0];
+    rd_seq.start(m_chip_env.vsqr.pbus_sqr);
+    data = rd_seq.data;
+endtask
