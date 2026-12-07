@@ -1,394 +1,250 @@
-class spi_fast_read_sha3_384_random_test extends host_mcu_spi_base_test;
-    `uvm_component_utils(spi_fast_read_sha3_384_random_test)
+// Add inside class host_i2c_base_test.
+// For readable, stable RW fields. expected_before='x disables the baseline value check.
+virtual task check_i2c_write_readback(
+    input logic [6:0] dev_addr,
+    input logic [31:0] addr,
+    input logic [31:0] write_data,
+    input bit use_amba = 0,
+    input bit expect_write_valid = 1,
+    input bit [31:0] rw_mask = '1,
+    input logic [31:0] expected_before = 'x
+);
+    bit [31:0] mask;
+    logic [31:0] read_data, write_payload, expected_data;
+    logic [7:0] byte_data;
+    int unsigned write_count;
 
-    localparam int SHA3_RATE_BYTES = 104;
-    localparam int SHA3_DIGEST_BYTES = 48;
-    localparam int POLL_MAX = 10000;
-    int iterations = 20, total_bytes = 8, tc = 0;
-    int spi_wait_ns = 100000;
-    int segment_len[$];
-    bit [23:0] flash_base;
-    bit [31:0] dram_base;
-    byte unsigned expected_data[];
-    bit [383:0] expected_digest;
-    logic [383:0] actual_digest;
-    bit jira_vector;
-    int pass_cnt, fail_cnt;
+    mask = rw_mask & (use_amba ? 32'hFFFF_FFFF : 32'h0000_00FF);
+    if ($isunknown(addr) || mask == 0 || (use_amba && addr[1:0] != 2'b00))
+        `uvm_fatal("I2C_WRITE_READBACK", $sformatf("Invalid address or mask: addr=0x%08h use_amba=%0b mask=0x%08h", addr, use_amba, mask))
+    if ($isunknown(write_data & mask))
+        `uvm_fatal("I2C_WRITE_READBACK", $sformatf("Write data is unknown: addr=0x%08h data=0x%08h mask=0x%08h", addr, write_data, mask))
 
-    function new(string name="spi_fast_read_sha3_384_random_test",
-                 uvm_component parent=null);
+    if (use_amba) begin
+        read_data = 'x;
+        m_i2c_seq.i2c_over_amba_read(dev_addr, addr, read_data);
+    end else begin
+        byte_data = 'x;
+        i2c_byte_rd(dev_addr, addr, byte_data);
+        read_data = {24'h0, byte_data};
+    end
+    if ($isunknown(read_data & mask) || (expected_before !== 'x && (read_data & mask) !== (expected_before & mask))) begin
+        `uvm_error("I2C_WRITE_READBACK", $sformatf("Read before write failed: addr=0x%08h expected=0x%08h actual=0x%08h mask=0x%08h", addr, expected_before, read_data, mask))
+        return;
+    end
+
+    write_count = 1;
+    if ((write_data & mask) == (read_data & mask)) begin
+        if (!expect_write_valid) begin
+            `uvm_error("I2C_WRITE_READBACK", $sformatf("Blocked-write test needs a different payload: addr=0x%08h data=0x%08h mask=0x%08h", addr, write_data, mask))
+            return;
+        end
+        write_count = 2;
+    end
+
+    for (int unsigned i = 0; i < write_count; i++) begin
+        write_payload = (read_data & ~mask) | (((write_count == 2 && i == 0) ? ~write_data : write_data) & mask);
+        expected_data = expect_write_valid ? write_payload : read_data;
+
+        if (use_amba)
+            m_i2c_seq.i2c_over_amba_write(dev_addr, addr, write_payload);
+        else
+            i2c_byte_wr(dev_addr, addr, write_payload[7:0]);
+
+        if (use_amba) begin
+            read_data = 'x;
+            m_i2c_seq.i2c_over_amba_read(dev_addr, addr, read_data);
+        end else begin
+            byte_data = 'x;
+            i2c_byte_rd(dev_addr, addr, byte_data);
+            read_data = {24'h0, byte_data};
+        end
+        if ((read_data & mask) !== (expected_data & mask)) begin
+            `uvm_error("I2C_WRITE_READBACK", $sformatf("Readback failed: addr=0x%08h use_amba=%0b allowed=%0b sent=0x%08h expected=0x%08h actual=0x%08h mask=0x%08h", addr, use_amba, expect_write_valid, write_payload, expected_data, read_data, mask))
+            return;
+        end
+    end
+endtask
+
+
+// Add inside class host_base_test.
+// For readable, stable RW fields. expected_before='x disables the baseline value check.
+virtual task check_mcu_write_readback(
+    input logic [31:0] addr,
+    input logic [31:0] write_data,
+    input bit use_amba = 0,
+    input bit expect_write_valid = 1,
+    input bit [31:0] rw_mask = '1,
+    input logic [31:0] expected_before = 'x
+);
+    bit [31:0] mask;
+    logic [31:0] read_data, write_payload, expected_data;
+    logic [7:0] byte_data;
+    int unsigned write_count;
+
+    mask = rw_mask & (use_amba ? 32'hFFFF_FFFF : 32'h0000_00FF);
+    if ($isunknown(addr) || mask == 0 || (use_amba && addr[1:0] != 2'b00))
+        `uvm_fatal("MCU_WRITE_READBACK", $sformatf("Invalid address or mask: addr=0x%08h use_amba=%0b mask=0x%08h", addr, use_amba, mask))
+    if ($isunknown(write_data & mask))
+        `uvm_fatal("MCU_WRITE_READBACK", $sformatf("Write data is unknown: addr=0x%08h data=0x%08h mask=0x%08h", addr, write_data, mask))
+
+    if (use_amba) begin
+        read_data = 'x;
+        mcu_word_rd(addr[31:8], addr[7:0], read_data);
+    end else begin
+        byte_data = 'x;
+        mcu_byte_rd(addr[31:8], addr[7:0], byte_data);
+        read_data = {24'h0, byte_data};
+    end
+    if ($isunknown(read_data & mask) || (expected_before !== 'x && (read_data & mask) !== (expected_before & mask))) begin
+        `uvm_error("MCU_WRITE_READBACK", $sformatf("Read before write failed: addr=0x%08h expected=0x%08h actual=0x%08h mask=0x%08h", addr, expected_before, read_data, mask))
+        return;
+    end
+
+    write_count = 1;
+    if ((write_data & mask) == (read_data & mask)) begin
+        if (!expect_write_valid) begin
+            `uvm_error("MCU_WRITE_READBACK", $sformatf("Blocked-write test needs a different payload: addr=0x%08h data=0x%08h mask=0x%08h", addr, write_data, mask))
+            return;
+        end
+        write_count = 2;
+    end
+
+    for (int unsigned i = 0; i < write_count; i++) begin
+        write_payload = (read_data & ~mask) | (((write_count == 2 && i == 0) ? ~write_data : write_data) & mask);
+        expected_data = expect_write_valid ? write_payload : read_data;
+
+        if (use_amba)
+            mcu_word_wr(addr[31:8], addr[7:0], write_payload);
+        else
+            mcu_byte_wr(addr[31:8], addr[7:0], write_payload[7:0]);
+
+        if (use_amba) begin
+            read_data = 'x;
+            mcu_word_rd(addr[31:8], addr[7:0], read_data);
+        end else begin
+            byte_data = 'x;
+            mcu_byte_rd(addr[31:8], addr[7:0], byte_data);
+            read_data = {24'h0, byte_data};
+        end
+        if ((read_data & mask) !== (expected_data & mask)) begin
+            `uvm_error("MCU_WRITE_READBACK", $sformatf("Readback failed: addr=0x%08h use_amba=%0b allowed=%0b sent=0x%08h expected=0x%08h actual=0x%08h mask=0x%08h", addr, use_amba, expect_write_valid, write_payload, expected_data, read_data, mask))
+            return;
+        end
+    end
+endtask
+
+
+class gpio_prot_en_test extends host_i2c_base_test;
+    `uvm_component_utils(gpio_prot_en_test)
+
+    typedef struct packed {
+        bit [31:0] first_addr;
+        bit [31:0] last_addr;
+        bit need_test_mode;
+    } gpio_range_t;
+
+    localparam gpio_range_t GPIO_RANGES [8] = '{
+        '{32'h1000_0216, 32'h1000_0216, 1'b0},
+        '{32'h1000_03A6, 32'h1000_03B1, 1'b0},
+        '{32'h1000_4546, 32'h1000_454C, 1'b0},
+        '{32'h1000_4550, 32'h1000_4558, 1'b0},
+        '{32'h1000_45AD, 32'h1000_45B7, 1'b1},
+        '{32'h1000_45B8, 32'h1000_45C8, 1'b0},
+        '{32'h1000_4602, 32'h1000_4605, 1'b1},
+        '{32'h1000_4606, 32'h1000_460F, 1'b0}
+    };
+
+    localparam bit [31:0] TEST_MODE_PAGE_ADDR = 32'h0010_0045;
+    localparam bit [7:0] TEST_KEY_OFFSET = 8'h00;
+    localparam bit [7:0] TEST_MODE_KEY = 8'h64;
+    localparam bit GPIO_USE_AMBA = 1'b0;
+
+    bit test_pin_forced;
+
+    function new(string name, uvm_component parent);
         super.new(name, parent);
     endfunction
 
-    task automatic build_pattern();
-        int remaining, n;
-        bit [63:0] jira = 64'h800e000010020000;
-        segment_len.delete();
-        remaining = (total_bytes == 0) ? $urandom_range(8,1) : total_bytes;
-        case (tc)
-            1: segment_len.push_back(8);
-            2: begin segment_len.push_back(4); segment_len.push_back(4); end
-            3: begin segment_len.push_back(3); segment_len.push_back(3); segment_len.push_back(2); end
-            default: begin
-                if (remaining == 8 && $urandom_range(4,0) == 0)
-                    segment_len.push_back(8);
-                else begin
-                    n = remaining;
-                    while (n > 0) begin
-                        int len;
-                        len = $urandom_range((n > 4) ? 4 : n, 1);
-                        segment_len.push_back(len);
-                        n -= len;
-                    end
-                end
-            end
-        endcase
-        if (tc != 0) remaining = 8;
-        expected_data = new[remaining];
-        foreach (expected_data[i])
-            expected_data[i] = jira_vector ? jira[63-i*8 -: 8] : byte'($urandom);
-        `uvm_info("SHA_PATTERN", $sformatf("segments=%p bytes=%0d data=%p",
-                  segment_len, remaining, expected_data), UVM_LOW)
-    endtask
+    virtual function bit [7:0] gpio_rw_mask(input bit [31:0] addr);
+        // Add address-specific masks here for registers with partial RW fields.
+        return 8'hFF;
+    endfunction
 
-    task automatic prepare_data();
-        int foff, doff, span, msg_len, flash_limit;
-        bit [31:0] addr, sentinel;
-        span = 0;
-        msg_len = expected_data.size();
-        flash_limit = m_host_top_cfg.spi_flash_addr_max;
-        foreach (segment_len[s]) span += ((segment_len[s]+3)/4)*4;
-        if (!reg_set.randomize() with {
-            mcu_target_addr[1:0] == 2'b00;
-            int'(flash_start_addr) + local::msg_len <= local::flash_limit;
-            int'(mcu_target_addr[11:0]) + local::span <= 4096;
-        }) `uvm_fatal("SHA_ADDR", "Address randomization failed")
-        flash_base = reg_set.flash_start_addr;
-        dram_base = reg_set.mcu_target_addr;
-        if (({1'b0,flash_base}+expected_data.size()-1)>25'h0ffffff ||
-            ({1'b0,dram_base}+span-1)>33'h0ffffffff)
-            `uvm_fatal("SHA_ADDR", "Address range wraps")
-        foff = 0; doff = 0;
-        foreach (segment_len[s]) begin
-            // Initialize DLM before SHA reset to detect missing writes.
-            for (int j=0; j<segment_len[s]; j+=4) begin
-                sentinel = '0;
-                for (int k=0; k<4 && j+k<segment_len[s]; k++)
-                    sentinel[8*k +: 8] = ~expected_data[foff+j+k];
-                addr = dram_base+doff+j;
-                mcu_word_wr(addr[31:8],addr[7:0],sentinel);
-            end
-            for (int j=0; j<segment_len[s]; j++) begin
-                m_reg_model.rom[dram_base+doff+j] = expected_data[foff+j];
-                m_spi_seq.spi_flash_write_byte(flash_base+foff+j,expected_data[foff+j]);
-            end
-            foff += segment_len[s];
-            doff += ((segment_len[s]+3)/4)*4;
+    virtual task set_gpio_test_mode(input bit test_mode_en);
+        bit [7:0] test_key;
+        logic [7:0] read_data;
+
+        if (test_mode_en) begin
+            force_en_testmode(1'b1);
+            test_pin_forced = 1'b1;
+        end
+        test_key = test_mode_en ? TEST_MODE_KEY : 8'h00;
+        mcu_reg_wr(TEST_MODE_PAGE_ADDR, TEST_KEY_OFFSET, test_key);
+        mcu_reg_rd(TEST_MODE_PAGE_ADDR, TEST_KEY_OFFSET, read_data);
+        if (read_data !== test_key)
+            `uvm_fatal("GPIO_TEST_MODE", $sformatf("Test key mismatch: enable=%0b expected=0x%02h actual=0x%02h", test_mode_en, test_key, read_data))
+
+        if (!test_mode_en && test_pin_forced) begin
+            release_en_testmode();
+            test_pin_forced = 1'b0;
         end
     endtask
 
-    task automatic reset_sha();
-        logic [31:0] rd;
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hD8,32'h2);
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hF0,32'h0);
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hFC,32'h40);
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hEC,32'h0);
-        mcu_word_rd(m_host_top_cfg.sha384_page_addr_1,8'hD8,rd);
-        if (rd[1:0] !== 2'b10) `uvm_fatal("SHA_MODE", "Invalid SHA mode")
-        mcu_word_rd(m_host_top_cfg.sha384_page_addr_1,8'hFC,rd);
-        if (rd[2] !== 1'b0 || rd[5] !== 1'b0)
-            `uvm_fatal("SHA_RESET", "Invalid SHA source or stale digest valid")
+    virtual task set_gpio_protection_config(input bit eff_mcu_debug_en, input bit gpio_prot_en);
+        logic [7:0] read_data;
+
+        force_eff_mcu_debug_en(eff_mcu_debug_en);
+        force_allow_list_and_gpio_prot_enable(1'b0, 1'b0, gpio_prot_en);
+        mcu_reg_rd(m_host_top_cfg.access_blocking_page_addr_1, 8'h00, read_data);
+        if (read_data[2] !== gpio_prot_en)
+            `uvm_fatal("GPIO_PROT_CFG", $sformatf("GPIO_PROT_EN mismatch: expected=%0b actual=%0b", gpio_prot_en, read_data[2]))
     endtask
 
-    task automatic spi_fast_read_chunk(input int n,
-                                       input bit [23:0] f_addr,
-                                       input bit [31:0] t_addr);
-        bit [15:0] read_num;
-        bit [1:0] wr_num;
-        logic [31:0] rd;
-        read_num = n-1;
-        wr_num = ((n>4) ? 4 : n)-1;
-        mcu_spi_preset();
-        mcu_reg_wr_bits(m_host_top_cfg.mcu_reg_page_addr_1,8'hD2,8'h00,8'h20);
-        mcu_word_rd(m_host_top_cfg.mcu_reg_page_addr_1,8'hD0,rd);
-        if (rd[21] !== 1'b0) `uvm_fatal("SPI_RMW", "D2[5] is not cleared")
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1,8'h32,read_num[7:0]);
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1,8'h33,read_num[15:8]);
-        mcu_spi_set_addr(f_addr,t_addr);
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1,8'h3D,8'h0B);
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1,8'h31,8'h00);
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hEC,{30'b0,wr_num});
-        mcu_word_rd(m_host_top_cfg.sha384_page_addr_1,8'hEC,rd);
-        if (rd[1:0] !== wr_num) `uvm_fatal("SHA_EC", "WR_NUM mismatch")
-        `uvm_info("SPI_SHA_READ", $sformatf("len=%0d read_num=%0d wr_num=%0d flash=%06h DLM=%08h",
-                  n,read_num,wr_num,f_addr,t_addr), UVM_LOW)
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1,8'h30,8'h04);
-        // Fixed guard; replace with documented SPI DONE polling when available.
-        #(spi_wait_ns * 1ns);
-    endtask
+    virtual task run_gpio_prot_case(input int unsigned tc, input bit eff_mcu_debug_en, input bit gpio_prot_en, input bit test_mode);
+        bit expect_write_valid;
+        bit [31:0] rw_mask;
+        logic [31:0] expected_before, mcu_write_data;
 
-    task automatic check_dlm(input int n, input int foff, input bit [31:0] t_addr);
-        logic [31:0] rd;
-        bit [31:0] addr;
-        for (int j=0; j<n; j+=4) begin
-            addr = t_addr+j;
-            mcu_word_rd(addr[31:8],addr[7:0],rd);
-            for (int k=0; k<4 && j+k<n; k++) begin
-                if (rd[8*k +: 8] !== expected_data[foff+j+k]) begin
-                    `uvm_fatal("SPI_DLM", $sformatf("addr=%08h expected=%02h actual=%02h",
-                               addr+k,expected_data[foff+j+k],rd[8*k +: 8]))
-                end
+        expect_write_valid = eff_mcu_debug_en || !gpio_prot_en;
+        expected_before = expect_write_valid ? 'x : '1;
+        mcu_write_data = expect_write_valid ? '1 : '0;
+
+        set_gpio_protection_config(eff_mcu_debug_en, gpio_prot_en);
+        `uvm_info("GPIO_PROT", $sformatf("TC%0d Test Mode=%0b DEBUG_EN=%0b GPIO_PROT_EN=%0b WRITE_ALLOWED=%0b", tc, test_mode, eff_mcu_debug_en, gpio_prot_en, expect_write_valid), UVM_LOW)
+
+        foreach (GPIO_RANGES[i]) begin
+            if (GPIO_RANGES[i].need_test_mode != test_mode)
+                continue;
+
+            for (bit [31:0] addr = GPIO_RANGES[i].first_addr; addr <= GPIO_RANGES[i].last_addr; addr++) begin
+                rw_mask = {24'h0, gpio_rw_mask(addr)};
+                check_i2c_write_readback(slv_dev_addr, addr, 32'h0, GPIO_USE_AMBA, expect_write_valid, rw_mask, expected_before);
+                check_mcu_write_readback(addr, mcu_write_data, GPIO_USE_AMBA, expect_write_valid, rw_mask, expect_write_valid ? 32'h0 : expected_before);
             end
         end
     endtask
 
-    task automatic finish_sha();
-        logic [31:0] rd;
-        bit valid;
-        valid = 0;
-        mcu_word_wr(m_host_top_cfg.sha384_page_addr_1,8'hFC,32'h08);
-        for (int i=0; i<POLL_MAX; i++) begin
-            mcu_word_rd(m_host_top_cfg.sha384_page_addr_1,8'hFC,rd);
-            if (rd[5] === 1'b1) begin valid=1; break; end
-            #100ns;
-        end
-        if (!valid) `uvm_fatal("SHA_TIMEOUT", "Digest valid timeout")
-        for (int i=0; i<12; i++) begin
-            mcu_word_rd(m_host_top_cfg.sha384_page_addr_1,byte'(8'hA4+i*4),rd);
-            actual_digest[32*i +: 32] = rd;
-        end
-    endtask
-
-    task run_phase(uvm_phase phase);
-        int foff, doff;
+    virtual task run_phase(uvm_phase phase);
         super.run_phase(phase);
-        phase.raise_objection(this);
-        void'($value$plusargs("SHA_ITER=%d",iterations));
-        void'($value$plusargs("SHA_TOTAL_BYTES=%d",total_bytes));
-        void'($value$plusargs("SHA_TC=%d",tc));
-        void'($value$plusargs("SPI_WAIT_NS=%d",spi_wait_ns));
-        jira_vector = $test$plusargs("SHA3_USE_ISSUE_VECTOR");
-        if (iterations<1 || !(total_bytes inside {[0:8]}) ||
-            !(tc inside {[0:3]}) || spi_wait_ns<1000 ||
-            (jira_vector && tc==0 && total_bytes!=8))
-            `uvm_fatal("SHA_CFG", "Invalid options")
+        phase.raise_objection(this, "Starting GPIO protection test");
         mcu_test_preset();
-        mcu_set_spi_spd(3'd5);
-        #2us;
-        check_sha3_golden_model();
-        pass_cnt=0; fail_cnt=0;
-        for (int iter=0; iter<iterations; iter++) begin
-            build_pattern();
-            prepare_data();
-            sha3_384(expected_data,expected_digest);
-            reset_sha();
-            foff=0; doff=0;
-            foreach (segment_len[s]) begin
-                spi_fast_read_chunk(segment_len[s],flash_base+foff,dram_base+doff);
-                foff += segment_len[s];
-                doff += ((segment_len[s]+3)/4)*4;
-            end
-            foff=0; doff=0;
-            foreach (segment_len[s]) begin
-                check_dlm(segment_len[s],foff,dram_base+doff);
-                foff += segment_len[s];
-                doff += ((segment_len[s]+3)/4)*4;
-            end
-            finish_sha();
-            if (actual_digest !== expected_digest) begin
-                fail_cnt++;
-                `uvm_error("SHA_DIGEST", $sformatf("iter=%0d expected=%096h actual=%096h",
-                           iter,expected_digest,actual_digest))
-            end else begin
-                pass_cnt++;
-                `uvm_info("SHA_PASS", $sformatf("iter=%0d segments=%p digest=%096h",
-                          iter,segment_len,actual_digest), UVM_LOW)
-            end
-        end
-        `uvm_info("SHA_REPORT", $sformatf("PASS=%0d FAIL=%0d",pass_cnt,fail_cnt), UVM_NONE)
-        phase.drop_objection(this);
-    endtask
+        i2c_test_preset();
 
-    task automatic check_sha3_golden_model();
-        byte unsigned msg[];
-        bit [383:0] got;
-        msg = new[3]; msg[0]=8'h61; msg[1]=8'h62; msg[2]=8'h63;
-        sha3_384(msg, got);
-        if (got !== 384'hec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25)
-            `uvm_fatal("SHA_GOLDEN", $sformatf("SHA3-384(abc) mismatch: %096h", got))
-        msg = new[8];
-        msg[0]=8'h80; msg[1]=8'h0e; msg[2]=8'h00; msg[3]=8'h00;
-        msg[4]=8'h10; msg[5]=8'h02; msg[6]=8'h00; msg[7]=8'h00;
-        sha3_384(msg, got);
-        if (got !== 384'hebf9b3b4e7717fd0ed1e70c60093d78fda784516bb663ee002f57ffc3a2244145088db84419ac5659cd78c9558e2d7b5)
-            `uvm_fatal("SHA_GOLDEN", $sformatf("SHA3-384(issue vector) mismatch: %096h", got))
-        `uvm_info("SHA_GOLDEN", "PASS: abc and Jira issue vectors", UVM_LOW)
+        for (int unsigned mode = 0; mode < 2; mode++) begin
+            force_eff_mcu_debug_en(1'b1);
+            set_gpio_test_mode(mode[0]);
+            // TC1 leaves the checked bits at 1 for TC2, in the same test mode.
+            run_gpio_prot_case(1, 1'b0, 1'b0, mode[0]);
+            run_gpio_prot_case(2, 1'b0, 1'b1, mode[0]);
+            run_gpio_prot_case(3, 1'b1, 1'b0, mode[0]);
+            run_gpio_prot_case(4, 1'b1, 1'b1, mode[0]);
+        end
+
+        force_eff_mcu_debug_en(1'b1);
+        set_gpio_test_mode(1'b0);
+        release_eff_mcu_debug_en();
+        #1us;
+        phase.drop_objection(this, "GPIO protection test completed");
     endtask
-    function automatic bit [63:0]
-        rotl64(input bit [63:0] value, input int unsigned sh);
-        if (sh == 0) return value;
-        return (value << sh) | (value >> (64-sh));
-    endfunction
-    function automatic int unsigned
-        rho_offset(input int x, input int y);
-        case (y)
-            0:
-                case (x)
-                    0:return 0;
-                    1:return 1;
-                    2:return 62;
-                    3:return 28;
-                    4:return 27;
-                endcase
-            1:
-                case (x)
-                    0:return 36;
-                    1:return 44;
-                    2:return 6;
-                    3:return 55;
-                    4:return 20;
-                endcase
-            2:
-                case (x)
-                    0:return 3;
-                    1:return 10;
-                    2:return 43;
-                    3:return 25;
-                    4:return 39;
-                endcase
-            3:
-                case (x)
-                    0:return 41;
-                    1:return 45;
-                    2:return 15;
-                    3:return 21;
-                    4:return 8;
-                endcase
-            4:
-                case (x)
-                    0:return 18;
-                    1:return 2;
-                    2:return 61;
-                    3:return 56;
-                    4:return 14;
-                endcase
-        endcase
-        return 0;
-    endfunction
-    function automatic bit [63:0]
-        keccak_rc(input int r);
-        case (r)
-             0:return 64'h0000000000000001;
-             1:return 64'h0000000000008082;
-             2:return 64'h800000000000808A;
-             3:return 64'h8000000080008000;
-             4:return 64'h000000000000808B;
-             5:return 64'h0000000080000001;
-             6:return 64'h8000000080008081;
-             7:return 64'h8000000000008009;
-             8:return 64'h000000000000008A;
-             9:return 64'h0000000000000088;
-            10:return 64'h0000000080008009;
-            11:return 64'h000000008000000A;
-            12:return 64'h000000008000808B;
-            13:return 64'h800000000000008B;
-            14:return 64'h8000000000008089;
-            15:return 64'h8000000000008003;
-            16:return 64'h8000000000008002;
-            17:return 64'h8000000000000080;
-            18:return 64'h000000000000800A;
-            19:return 64'h800000008000000A;
-            20:return 64'h8000000080008081;
-            21:return 64'h8000000000008080;
-            22:return 64'h0000000080000001;
-            23:return 64'h8000000080008008;
-        endcase
-        return 64'h0;
-    endfunction
-    task automatic keccak_f1600(inout bit [63:0] A [0:24]);
-        bit [63:0] C [0:4];
-        bit [63:0] D [0:4];
-        bit [63:0] B [0:24];
-        int x;
-        int y;
-        int new_x;
-        int new_y;
-        for (int round = 0; round < 24; round++) begin
-            for (x = 0; x < 5; x++) begin
-                C[x] = A[x + 5*0] ^ A[x + 5*1] ^ A[x + 5*2] ^ A[x + 5*3] ^ A[x + 5*4];
-            end
-            for (x = 0; x < 5; x++) begin
-                D[x] = C[(x+4)%5] ^ rotl64(C[(x+1)%5], 1);
-            end
-            for (y = 0; y < 5; y++) begin
-                for (x = 0; x < 5; x++) begin
-                    A[x + 5*y] ^= D[x];
-                end
-            end
-            for (x = 0; x < 25; x++)
-                B[x] = '0;
-            for (y = 0; y < 5; y++) begin
-                for (x = 0; x < 5; x++) begin
-                    new_x = y;
-                    new_y = (2*x + 3*y) % 5;
-                    B[new_x + 5*new_y]
-                        = rotl64(A[x + 5*y], rho_offset(x, y));
-                end
-            end
-            for (y = 0; y < 5; y++) begin
-                for (x = 0; x < 5; x++) begin
-                    A[x + 5*y]
-                        = B[x + 5*y] ^ (~B[((x+1)%5) + 5*y] & B[((x+2)%5) + 5*y]);
-                end
-            end
-            A[0] ^= keccak_rc(round);
-        end
-    endtask
-    task automatic sha3_absorb_block(inout bit [63:0] A [0:24], input byte unsigned block [0:103]);
-        int lane;
-        int byte_pos;
-        bit [63:0] temp;
-        for (int i = 0; i < SHA3_RATE_BYTES; i++) begin
-            lane = i / 8;
-            byte_pos = i % 8;
-            temp = { 56'h0, block[i] };
-            A[lane] ^= temp << (byte_pos * 8);
-        end
-        keccak_f1600(A);
-    endtask
-    task automatic sha3_384(input byte unsigned msg[], output bit [383:0] digest);
-        bit [63:0] A [0:24];
-        byte unsigned block [0:103];
-        byte unsigned digest_byte [0:47];
-        int offset;
-        int remain;
-        int lane;
-        int byte_pos;
-        for (int i = 0; i < 25; i++)
-            A[i] = 64'h0;
-        offset = 0;
-        while ((msg.size() - offset) >= SHA3_RATE_BYTES) begin
-            for (int i = 0; i < SHA3_RATE_BYTES; i++)
-                block[i] = msg[offset+i];
-            sha3_absorb_block(A, block);
-            offset += SHA3_RATE_BYTES;
-        end
-        for (int i = 0; i < SHA3_RATE_BYTES; i++)
-            block[i] = 8'h00;
-        remain = msg.size() - offset;
-        for (int i = 0; i < remain; i++)
-            block[i] = msg[offset+i];
-        block[remain] ^= 8'h06;
-        block[SHA3_RATE_BYTES-1] ^= 8'h80;
-        sha3_absorb_block(A, block);
-        for (int i = 0; i < SHA3_DIGEST_BYTES; i++) begin
-            lane = i / 8;
-            byte_pos = i % 8;
-            digest_byte[i] = A[lane][byte_pos*8 +: 8];
-        end
-        digest = '0;
-        for (int i = 0; i < SHA3_DIGEST_BYTES; i++) begin
-            digest[383-i*8 -: 8] = digest_byte[i];
-        end
-    endtask
-endclass : spi_fast_read_sha3_384_random_test
+endclass : gpio_prot_en_test
