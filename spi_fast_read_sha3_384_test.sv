@@ -1,205 +1,405 @@
-class gpio_prot_en_test extends host_i2c_base_test;
-    `uvm_component_utils(gpio_prot_en_test)
+class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
+    `uvm_component_utils(i2c_rw_tcon_page_access_block_and_lock_test)
 
     typedef struct packed {
-        bit [31:0] first_addr;
-        bit [31:0] last_addr;
-        bit allow_test_entry_override;
-    } gpio_range_t;
+        logic [31:0] first_addr;
+        logic [31:0] last_addr;
+        bit allow_test_entry;
+    } tcon_range_t;
 
-    localparam bit [31:0] GPIO_I2C_BYTE_ONLY_ADDR = 32'h1000_0216;
-    localparam bit [7:0] GPIO_0216_WDATA = 8'b0011_1000;
-    localparam gpio_range_t GPIO_RANGES [5] = '{
-        '{32'h1000_03A6, 32'h1000_03B1, 1'b0},
-        '{32'h1000_4546, 32'h1000_454C, 1'b1},
-        '{32'h1000_4550, 32'h1000_4558, 1'b1},
-        '{32'h1000_45AD, 32'h1000_45C8, 1'b1},
-        '{32'h1000_4602, 32'h1000_460F, 1'b1}
+    localparam tcon_range_t TCON_RANGES[11] = '{
+        '{32'h1000_0000, 32'h1000_00FF, 1'b0},
+        '{32'h1000_0100, 32'h1000_03FF, 1'b1},
+        '{32'h1000_0400, 32'h1000_09FF, 1'b0},
+        '{32'h1000_0A00, 32'h1000_0BFF, 1'b1},
+        '{32'h1000_0C00, 32'h1000_0CFF, 1'b0},
+        '{32'h1000_0D00, 32'h1000_0DFF, 1'b1},
+        '{32'h1000_0E00, 32'h1000_44FF, 1'b0},
+        '{32'h1000_4500, 32'h1000_45FF, 1'b1},
+        '{32'h1000_4600, 32'h1000_51FF, 1'b0},
+        '{32'h1000_5200, 32'h1000_52FF, 1'b1},
+        '{32'h1000_5300, 32'h1000_FFFF, 1'b0}
     };
 
-    localparam bit [23:0] GPIO_PAGE_45 = 24'h100045;
-    localparam bit GPIO_USE_AMBA = 1'b0;
+    typedef enum int {BOOT_LOG, AHB_DMA, CRC_REG, MCU_CTRL_REG, UART_REG, INT_CTRL, CRYPTO_REG, TIMER_REG} amba_region_e;
+    localparam int NUM_AMBA_REGIONS = int'(TIMER_REG) + 1;
+    localparam logic [31:0] AMBA_RANGES[NUM_AMBA_REGIONS][2] = '{
+        '{32'h0020_0000, 32'h0020_0FFF},
+        '{32'h0020_2000, 32'h0021_1FFF},
+        '{32'h0021_2000, 32'h0021_2FFF},
+        '{32'h1001_0000, 32'h1004_FFFF},
+        '{32'h1005_0000, 32'h1005_0FFF},
+        '{32'h1005_1000, 32'h1005_1FFF},
+        '{32'h1005_2000, 32'h1005_3FFF},
+        '{32'h1005_4000, 32'h1005_4FFF}
+    };
+    localparam int BURST_LEN = 4;
+    localparam int MAX_PROBE_TRIES = 128;
+    localparam int PAGE_45_RANGE = 7;
+    localparam logic [23:0] TEST_KEY_PAGE = 24'h100045;
+
+    logic [31:0] tcon_probe[$size(TCON_RANGES)];
+    logic [31:0] amba_probe[NUM_AMBA_REGIONS];
+    logic [31:0] burst_addr;
+    logic [7:0] burst_rw_mask[BURST_LEN];
 
     function new(string name, uvm_component parent);
         super.new(name, parent);
     endfunction
-
-    virtual function int default_gpio_test_entry();
-        return -1;
-    endfunction
-
-    virtual function bit [7:0] gpio_rw_mask(input bit [31:0] addr);
-        // Add address-specific masks here for registers with partial RW fields.
-        return 8'hFF;
-    endfunction
-
-    virtual task set_gpio_protection_config(input bit eff_mcu_debug_en, input bit gpio_prot_en);
-        logic [7:0] read_data;
-
-        force_eff_mcu_debug_en(eff_mcu_debug_en);
-        force_allow_list_and_gpio_prot_enable(1'b0, 1'b0, gpio_prot_en);
-        mcu_reg_rd(m_host_top_cfg.access_blocking_page_addr_1, 8'h00, read_data);
-        if (read_data[2] !== gpio_prot_en)
-            `uvm_fatal("GPIO_PROT_CFG", $sformatf("GPIO_PROT_EN mismatch: expected=%0b actual=%0b", gpio_prot_en, read_data[2]))
-    endtask
-
-    local task seed_gpio_blocked_ranges(input bit allow_test_entry);
-        set_gpio_protection_config(1'b0, 1'b0);
-        `uvm_info("GPIO_PROT", "Seeding readable values before the selected blocked-write TC", UVM_LOW)
-
-        foreach (GPIO_RANGES[i]) begin
-            if (!allow_test_entry && GPIO_RANGES[i].first_addr[31:8] == GPIO_PAGE_45)
-                continue;
-            if (allow_test_entry && GPIO_RANGES[i].allow_test_entry_override)
-                continue;
-
-            for (bit [31:0] addr = GPIO_RANGES[i].first_addr; addr <= GPIO_RANGES[i].last_addr; addr++)
-                check_mcu_write_readback(addr, '1, GPIO_USE_AMBA, 1'b1, {24'h0, gpio_rw_mask(addr)});
-        end
-    endtask
-
-    virtual task run_gpio_prot_case(input bit eff_mcu_debug_en, input bit gpio_prot_en, input bit allow_test_entry);
-        int unsigned tc;
-        bit expect_write_valid;
-        bit [31:0] rw_mask;
-        logic [31:0] expected_before, write_data;
-
-        tc = 1 + int'({eff_mcu_debug_en, gpio_prot_en, allow_test_entry});
-        set_gpio_protection_config(eff_mcu_debug_en, gpio_prot_en);
-        `uvm_info("GPIO_PROT", $sformatf("TC%0d DEBUG_EN=%0b GPIO_PROT_EN=%0b ALLOW_TEST_ENTRY=%0b", tc, eff_mcu_debug_en, gpio_prot_en, allow_test_entry), UVM_LOW)
-
-        foreach (GPIO_RANGES[i]) begin
-            if (!allow_test_entry && GPIO_RANGES[i].first_addr[31:8] == GPIO_PAGE_45)
-                continue;
-
-            expect_write_valid = eff_mcu_debug_en || !gpio_prot_en || (GPIO_RANGES[i].allow_test_entry_override && allow_test_entry);
-            expected_before = expect_write_valid ? 'x : '1;
-            write_data = expect_write_valid ? '1 : '0;
-
-            for (bit [31:0] addr = GPIO_RANGES[i].first_addr; addr <= GPIO_RANGES[i].last_addr; addr++) begin
-                rw_mask = {24'h0, gpio_rw_mask(addr)};
-                check_i2c_write_readback(slv_dev_addr, addr, 32'h0, GPIO_USE_AMBA, expect_write_valid, rw_mask, expected_before);
-                check_mcu_write_readback(addr, write_data, GPIO_USE_AMBA, expect_write_valid, rw_mask, expect_write_valid ? 32'h0 : expected_before);
-            end
-        end
-    endtask
-
-    virtual task run_gpio_0216_case(input bit eff_mcu_debug_en, input bit gpio_prot_en, input bit allow_test_entry, input logic [7:0] initial_data);
-        int unsigned tc;
-        bit expect_write_valid;
-        bit [7:0] mask;
-        logic [7:0] read_data, expected_data;
-
-        tc = 1 + int'({eff_mcu_debug_en, gpio_prot_en, allow_test_entry});
-        expect_write_valid = eff_mcu_debug_en || !gpio_prot_en;
-        mask = gpio_rw_mask(GPIO_I2C_BYTE_ONLY_ADDR);
-        if (mask == 0 || $isunknown(initial_data & mask) || (initial_data & mask) === (GPIO_0216_WDATA & mask)) begin
-            `uvm_error("GPIO_0216", $sformatf("TC%0d needs a known baseline different from 0x%02h on checked bits: initial=0x%02h mask=0x%02h", tc, GPIO_0216_WDATA, initial_data, mask))
-            return;
-        end
-
-        set_gpio_protection_config(eff_mcu_debug_en, gpio_prot_en);
-
-        read_data = 'x;
-        i2c_byte_rd(slv_dev_addr, GPIO_I2C_BYTE_ONLY_ADDR, read_data);
-        if ((read_data & mask) !== (initial_data & mask)) begin
-            `uvm_error("GPIO_0216", $sformatf("TC%0d prewrite read: expected=0x%02h actual=0x%02h mask=0x%02h", tc, initial_data, read_data, mask))
-            return;
-        end
-
-        i2c_byte_wr(slv_dev_addr, GPIO_I2C_BYTE_ONLY_ADDR, GPIO_0216_WDATA);
-        expected_data = expect_write_valid ? GPIO_0216_WDATA : initial_data;
-        read_data = 'x;
-        i2c_byte_rd(slv_dev_addr, GPIO_I2C_BYTE_ONLY_ADDR, read_data);
-        if ((read_data & mask) !== (expected_data & mask))
-            `uvm_error("GPIO_0216", $sformatf("TC%0d write_allowed=%0b expected=0x%02h actual=0x%02h mask=0x%02h", tc, expect_write_valid, expected_data, read_data, mask))
-        else
-            `uvm_info("GPIO_0216", $sformatf("TC%0d PASS: write_allowed=%0b sent=0x%02h readback=0x%02h", tc, expect_write_valid, GPIO_0216_WDATA, read_data), UVM_LOW)
-    endtask
 
     virtual task run_phase(uvm_phase phase);
-        int selected_tc, gpio_0216_tc, entry_mode, requested_entry_mode;
-        int unsigned cfg_index;
-        bit run_selected_tc, run_0216_only, allow_test_entry;
-        string entry_option;
-        logic [7:0] gpio_0216_initial_data;
+        logic [6:0] dev32, dev16;
+        bit saved_addr_mode;
 
         super.run_phase(phase);
-        phase.raise_objection(this, "Starting GPIO protection test");
-        entry_mode = default_gpio_test_entry();
-        if ($value$plusargs("GPIO_TEST_ENTRY=%s", entry_option)) begin
-            case (entry_option)
-                "0": requested_entry_mode = 0;
-                "1": requested_entry_mode = 1;
-                "random": requested_entry_mode = -1;
-                default: `uvm_fatal("GPIO_PROT", "GPIO_TEST_ENTRY must be 0, 1, or random")
-            endcase
-            if (entry_mode >= 0 && requested_entry_mode >= 0 && entry_mode != requested_entry_mode)
-                `uvm_fatal("GPIO_PROT", "GPIO_TEST_ENTRY conflicts with this UVM test's preset")
-            if (entry_mode < 0)
-                entry_mode = requested_entry_mode;
-        end
+        phase.raise_objection(this);
+        saved_addr_mode = m_host_top_cfg.i2c_32bit_addr_mode;
+        mcu_test_preset(0, 0, 1);
+        set_i2c_32bit_mode(dev32);
+        #100us;
+        force_eff_mcu_debug_en(1'b1);
+        select_probes();
 
-        run_selected_tc = $value$plusargs("GPIO_PROT_TC=%d", selected_tc);
-        run_0216_only = $value$plusargs("GPIO_0216_TC=%d", gpio_0216_tc);
-        if (run_selected_tc && run_0216_only)
-            `uvm_fatal("GPIO_PROT", "Choose one of GPIO_PROT_TC and GPIO_0216_TC")
-        if (run_0216_only)
-            selected_tc = gpio_0216_tc;
+        `uvm_info(get_type_name(), "TC1: Allow-list hit/miss and TCON byte burst", UVM_LOW)
+        check_list_access(dev32, 1'b1);
+        check_list_access(dev32, 1'b0);
+        check_burst_boundary(dev32, 32);
+        set_i2c_16bit_mode(dev16);
+        check_list_access(dev16, 1'b0);
+        check_burst_boundary(dev16, 16);
 
-        if (run_selected_tc || run_0216_only) begin
-            if (!(selected_tc inside {[1:8]}))
-                `uvm_fatal("GPIO_PROT", "GPIO TC must be in the range 1..8")
-            cfg_index = selected_tc - 1;
-            if (entry_mode >= 0 && entry_mode != int'(cfg_index[0]))
-                `uvm_fatal("GPIO_PROT", $sformatf("TC%0d requires ALLOW_TEST_ENTRY=%0b at preset", selected_tc, cfg_index[0]))
-            entry_mode = int'(cfg_index[0]);
-        end
+        `uvm_info(get_type_name(), "TC2: Default Region permissions with allow list disabled", UVM_LOW)
+        set_i2c_32bit_mode(dev32);
+        force_allow_list_and_gpio_prot_enable(.i2c_en(0), .aux_en(0), .gpio_en(0));
+        check_default_access(dev32, 1'b1);
+        check_default_access(dev32, 1'b0);
+        set_i2c_16bit_mode(dev16);
+        check_default_access(dev16, 1'b0);
 
-        allow_test_entry = entry_mode < 0 ? ($urandom_range(1, 0) != 0) : (entry_mode != 0);
-        `uvm_info("GPIO_PROT", $sformatf("Startup: ALLOW_TEST_ENTRY=%0b selected_tc=%0d gpio_0216_only=%0b", allow_test_entry, (run_selected_tc || run_0216_only) ? selected_tc : 0, run_0216_only), UVM_LOW)
-        if (allow_test_entry)
-            mcu_test_preset(0, 0, 1);
-        else
-            mcu_test_preset();
-        i2c_test_preset();
-
-        set_gpio_protection_config(1'b1, 1'b0);
-        gpio_0216_initial_data = 'x;
-        i2c_byte_rd(slv_dev_addr, GPIO_I2C_BYTE_ONLY_ADDR, gpio_0216_initial_data);
-
-        if (run_selected_tc || run_0216_only) begin
-            run_gpio_0216_case(cfg_index[2], cfg_index[1], allow_test_entry, gpio_0216_initial_data);
-            if (run_selected_tc) begin
-                if (!cfg_index[2] && cfg_index[1])
-                    seed_gpio_blocked_ranges(allow_test_entry);
-                run_gpio_prot_case(cfg_index[2], cfg_index[1], allow_test_entry);
-            end
-        end else begin
-            // Attempt the blocked 0x38 write while the initial value is intact.
-            run_gpio_0216_case(1'b0, 1'b1, allow_test_entry, gpio_0216_initial_data);
-            run_gpio_0216_case(1'b0, 1'b0, allow_test_entry, gpio_0216_initial_data);
-
-            run_gpio_prot_case(1'b0, 1'b0, allow_test_entry);
-            run_gpio_prot_case(1'b0, 1'b1, allow_test_entry);
-            run_gpio_prot_case(1'b1, 1'b0, allow_test_entry);
-            run_gpio_prot_case(1'b1, 1'b1, allow_test_entry);
-        end
-
+        `uvm_info(get_type_name(), "TC3: Allow-list configuration lock", UVM_LOW)
+        if (saved_addr_mode)
+            set_i2c_32bit_mode(dev32);
+        program_probe_entries(1'b0, 1'b1);
         release_eff_mcu_debug_en();
-        #1us;
-        phase.drop_objection(this, "GPIO protection test completed");
+        verify_multi_allow_list_lock();
+
+        m_host_top_cfg.i2c_32bit_addr_mode = saved_addr_mode;
+        phase.drop_objection(this);
+    endtask : run_phase
+
+    local task set_i2c_32bit_mode(output logic [6:0] dev_addr);
+        m_host_top_cfg.i2c_32bit_addr_mode = 1'b1;
+        i2c_test_preset();
+        rand_i2c_ffm_dev_addr(dev_addr);
     endtask
-endclass : gpio_prot_en_test
 
-class gpio_prot_en_test_entry_test extends gpio_prot_en_test;
-    `uvm_component_utils(gpio_prot_en_test_entry_test)
+    local task set_i2c_16bit_mode(output logic [6:0] dev_addr);
+        m_host_top_cfg.i2c_32bit_addr_mode = 1'b0;
+        set_i2c_16bit_in_32bit_addr();
+        dev_addr = m_host_top_cfg.hw_i2c_slv_dev_addr_0;
+    endtask
 
-    function new(string name, uvm_component parent);
-        super.new(name, parent);
+    local task set_page_45_protect_key(input bit enable);
+        logic [7:0] key, key_rd;
+        key = enable ? 8'h64 : 8'h00;
+        mcu_reg_wr(TEST_KEY_PAGE, 8'h00, key);
+        mcu_reg_rd(TEST_KEY_PAGE, 8'h00, key_rd);
+        if (key_rd !== key)
+            `uvm_fatal(get_type_name(), $sformatf("Page 45 protect key expected=%02h actual=%02h", key, key_rd))
+    endtask
+
+    local function bit is_probe_allowed(input logic [31:0] addr, input bit use_amba);
+        if (use_amba && addr inside {[32'h1001_A500:32'h1001_A7FF]})
+            return 1'b0;
+        if (!use_amba && addr inside {
+            32'h1000_0216, [32'h1000_03A6:32'h1000_03B1],
+            32'h1000_0762, 32'h1000_0766, [32'h1000_0758:32'h1000_0759],
+            [32'h1000_1800:32'h1000_1CFF],
+            [32'h1000_4500:32'h1000_4503], 32'h1000_4520, 32'h1000_45DF,
+            [32'h1000_4546:32'h1000_454C], [32'h1000_4550:32'h1000_4558],
+            [32'h1000_45AD:32'h1000_45C8], [32'h1000_4602:32'h1000_460F],
+            [32'h1000_47AC:32'h1000_47AF]})
+            return 1'b0;
+        for (int i = 0; i < (use_amba ? 4 : 1); i++) begin
+            if (w1c_addr.exists(addr+i) || wo_addr.exists(addr+i) || ignore_addr.exists(addr+i))
+                return 1'b0;
+        end
+        return 1'b1;
     endfunction
 
-    virtual function int default_gpio_test_entry();
-        return 1;
-    endfunction
-endclass : gpio_prot_en_test_entry_test
+    local task probe_writable_bits(input logic [31:0] addr, input bit use_amba, output logic [31:0] mask);
+        logic [31:0] before_data, changed_data, restored_data;
+        logic [7:0] before_byte, changed_byte, restored_byte;
+
+        if (use_amba) begin
+            mcu_word_rd(addr[31:8], addr[7:0], before_data);
+            if ($isunknown(before_data)) begin
+                mask = '0;
+                return;
+            end
+            mcu_word_wr(addr[31:8], addr[7:0], ~before_data);
+            mcu_word_rd(addr[31:8], addr[7:0], changed_data);
+            mcu_word_wr(addr[31:8], addr[7:0], before_data);
+            mcu_word_rd(addr[31:8], addr[7:0], restored_data);
+        end else begin
+            mcu_byte_rd(addr[31:8], addr[7:0], before_byte);
+            if ($isunknown(before_byte)) begin
+                mask = '0;
+                return;
+            end
+            mcu_byte_wr(addr[31:8], addr[7:0], ~before_byte);
+            mcu_byte_rd(addr[31:8], addr[7:0], changed_byte);
+            mcu_byte_wr(addr[31:8], addr[7:0], before_byte);
+            mcu_byte_rd(addr[31:8], addr[7:0], restored_byte);
+            before_data = {24'h0, before_byte};
+            changed_data = {24'h0, changed_byte};
+            restored_data = {24'h0, restored_byte};
+        end
+        mask = '0;
+        if (!$isunknown({before_data, changed_data, restored_data}) && restored_data === before_data)
+            mask = before_data ^ changed_data;
+    endtask
+
+    local task randomize_amba_probe(input amba_region_e region_id, output logic [31:0] addr);
+        bit random_ok;
+        case (region_id)
+            BOOT_LOG: begin
+                random_ok = boot_log_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = boot_log_set_n9.addr;
+            end
+            AHB_DMA: begin
+                random_ok = ahb_dma_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = ahb_dma_set_n9.addr;
+            end
+            CRC_REG: begin
+                random_ok = crc_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = crc_set_n9.addr;
+            end
+            MCU_CTRL_REG: begin
+                random_ok = mcu_reg_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = mcu_reg_set_n9.addr;
+            end
+            UART_REG: begin
+                random_ok = uart_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = uart_set_n9.addr;
+            end
+            INT_CTRL: begin
+                random_ok = int_control_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = int_control_set_n9.addr;
+            end
+            CRYPTO_REG: begin
+                random_ok = crypto_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = crypto_set_n9.addr;
+            end
+            TIMER_REG: begin
+                random_ok = timer_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                addr = timer_set_n9.addr;
+            end
+            default: `uvm_fatal(get_type_name(), "Unknown AMBA region")
+        endcase
+        if (!random_ok || $isunknown(addr) ||
+            addr < AMBA_RANGES[region_id][0] || addr > AMBA_RANGES[region_id][1]-3)
+            `uvm_fatal(get_type_name(), $sformatf("Cannot randomize aligned word in %s", region_id.name()))
+    endtask
+
+    local task select_probes();
+        logic [31:0] candidate, mask;
+        bit found;
+        set_mcu_scb_compare(0);
+        foreach (amba_probe[i]) begin
+            found = 1'b0;
+            repeat (MAX_PROBE_TRIES) begin
+                randomize_amba_probe(amba_region_e'(i), candidate);
+                if (!is_probe_allowed(candidate, 1'b1))
+                    continue;
+                probe_writable_bits(candidate, 1'b1, mask);
+                if (mask != 0) begin
+                    amba_probe[i] = candidate;
+                    found = 1'b1;
+                    break;
+                end
+            end
+            if (!found)
+                `uvm_fatal(get_type_name(), $sformatf("No writable AMBA probe for region index %0d", i))
+        end
+
+        foreach (tcon_probe[i]) begin
+            if (i != PAGE_45_RANGE)
+                select_tcon_probe(i);
+        end
+        set_page_45_protect_key(1'b1);
+        select_tcon_probe(PAGE_45_RANGE);
+        set_page_45_protect_key(1'b0);
+
+        found = 1'b0;
+        repeat (MAX_PROBE_TRIES) begin
+            if (!tcon_reg_set_n9.randomize() with {
+                data_num == BURST_LEN; byte_num == 1;
+                addr inside {[32'h1000_0D00:32'h1000_0DFC], [32'h1000_3000:32'h1000_42FC]};
+                addr[7:0] <= 8'hFC;
+            })
+                `uvm_fatal(get_type_name(), "Cannot randomize a four-byte TCON window")
+            burst_addr = tcon_reg_set_n9.addr;
+            found = 1'b1;
+            foreach (burst_rw_mask[i]) begin
+                if (!is_probe_allowed(burst_addr+i, 1'b0)) begin
+                    found = 1'b0;
+                    break;
+                end
+                probe_writable_bits(burst_addr+i, 1'b0, mask);
+                burst_rw_mask[i] = mask[7:0];
+                if (burst_rw_mask[i] == 0) begin
+                    found = 1'b0;
+                    break;
+                end
+            end
+            if (found)
+                break;
+        end
+        set_mcu_scb_compare(1);
+        if (!found)
+            `uvm_fatal(get_type_name(), "No four consecutive writable TCON bytes for the burst check")
+    endtask
+
+    local task select_tcon_probe(input int range_index);
+        logic [31:0] candidate, mask, first_addr, last_addr;
+        first_addr = TCON_RANGES[range_index].first_addr;
+        last_addr = TCON_RANGES[range_index].last_addr;
+
+        repeat (MAX_PROBE_TRIES) begin
+            if (!tcon_reg_set_n9.randomize() with {
+                data_num == 1; byte_num == 1;
+                addr inside {[local::first_addr:local::last_addr]};
+            })
+                `uvm_fatal(get_type_name(), $sformatf("Cannot randomize TCON range %08h-%08h", first_addr, last_addr))
+            candidate = tcon_reg_set_n9.addr;
+            if (!is_probe_allowed(candidate, 1'b0))
+                continue;
+            probe_writable_bits(candidate, 1'b0, mask);
+            if (mask != 0) begin
+                tcon_probe[range_index] = candidate;
+                return;
+            end
+        end
+        `uvm_fatal(get_type_name(), $sformatf("No writable TCON probe in %08h-%08h", first_addr, last_addr))
+    endtask
+
+    local task program_probe_entries(input bit use_amba, input bit hit);
+        address_list_entry entries[];
+        entries = new[hit ? (use_amba ? NUM_AMBA_REGIONS : $size(tcon_probe)) : 1];
+        foreach (entries[i]) begin
+            entries[i] = new();
+            if (hit)
+                entries[i].start_addr = use_amba ? amba_probe[i] : tcon_probe[i];
+            else
+                entries[i].start_addr = use_amba ? tcon_probe[0] : amba_probe[0];
+            entries[i].end_addr = entries[i].start_addr + ((hit ? use_amba : !use_amba) ? 3 : 0);
+        end
+        i2c_allow_list_config(entries.size(), entries);
+    endtask
+
+    local task check_list_access(input logic [6:0] dev_addr, input bit use_amba);
+        force_eff_mcu_debug_en(1'b0);
+        program_probe_entries(use_amba, 1'b1);
+        check_probe_group(dev_addr, use_amba, 1'b1, 1'b0, "TC1 HIT DEBUG=0 ENTRY=1");
+
+        program_probe_entries(use_amba, 1'b0);
+        check_probe_group(dev_addr, use_amba, 1'b0, 1'b0, "TC1 MISS DEBUG=0 ENTRY=1");
+        force_eff_mcu_debug_en(1'b1);
+        check_probe_group(dev_addr, use_amba, 1'b0, 1'b0, "TC1 MISS DEBUG=1 ENTRY=1");
+    endtask
+
+    local task check_default_access(input logic [6:0] dev_addr, input bit use_amba);
+        force_eff_mcu_debug_en(1'b1);
+        check_probe_group(dev_addr, use_amba, 1'b1, 1'b0, "TC2 DEBUG=1 ENTRY=1");
+        force_eff_mcu_debug_en(1'b0);
+        check_probe_group(dev_addr, use_amba, 1'b0, 1'b1, "TC2 DEBUG=0 ENTRY=1");
+    endtask
+
+    local task check_probe_group(
+        input logic [6:0] dev_addr, input bit use_amba, input bit write_allowed,
+        input bit apply_entry_rule, input string label
+    );
+        if (use_amba) begin
+            foreach (amba_probe[i])
+                check_single_probe(dev_addr, amba_probe[i], 1'b1, write_allowed, label);
+        end else begin
+            foreach (tcon_probe[i]) begin
+                if (i != PAGE_45_RANGE)
+                    check_single_probe(dev_addr, tcon_probe[i], 1'b0,
+                                       write_allowed || (apply_entry_rule && TCON_RANGES[i].allow_test_entry), label);
+            end
+            check_page_45_access(dev_addr, write_allowed || (apply_entry_rule && TCON_RANGES[PAGE_45_RANGE].allow_test_entry), label);
+        end
+    endtask
+
+    local task check_page_45_access(input logic [6:0] dev_addr, input bit write_allowed, input string label);
+        set_page_45_protect_key(1'b1);
+        check_single_probe(dev_addr, tcon_probe[PAGE_45_RANGE], 1'b0, write_allowed, label);
+        set_page_45_protect_key(1'b0);
+    endtask
+
+    local task check_single_probe(
+        input logic [6:0] dev_addr, input logic [31:0] addr, input bit use_amba,
+        input bit write_allowed, input string label
+    );
+        `uvm_info(get_type_name(), $sformatf("%s dev=%02h addr=%08h amba=%0b write_allowed=%0b", label, dev_addr, addr, use_amba, write_allowed), UVM_LOW)
+        if (write_allowed)
+            i2c_write_valid_check(dev_addr, addr, use_amba);
+        else
+            i2c_write_fail_check(dev_addr, addr, use_amba);
+        i2c_read_valid_check(dev_addr, addr, use_amba);
+    endtask
+
+    local task check_burst_boundary(input logic [6:0] dev_addr, input int addr_bits);
+        address_list_entry entries[];
+        byte payload[$];
+        logic [31:0] addr;
+        logic [7:0] before_data[BURST_LEN];
+        logic [7:0] expected, mcu_rdata, i2c_rdata;
+
+        entries = new[1];
+        entries[0] = new();
+        entries[0].start_addr = burst_addr + 1;
+        entries[0].end_addr = burst_addr + 2;
+        i2c_allow_list_config(entries.size(), entries);
+        force_eff_mcu_debug_en(1'b0);
+        set_mcu_scb_compare(0);
+        set_i2c_scb_compare(0);
+        `uvm_info(get_type_name(), $sformatf("TC1 I2C%0d burst base=%08h START=%08h END=%08h", addr_bits, burst_addr, entries[0].start_addr, entries[0].end_addr), UVM_LOW)
+
+        foreach (before_data[i]) begin
+            addr = burst_addr + i;
+            mcu_byte_rd(addr[31:8], addr[7:0], before_data[i]);
+            if ($isunknown(before_data[i]))
+                `uvm_fatal(get_type_name(), $sformatf("Unknown burst baseline addr=%08h", addr))
+            payload.push_back(byte'(before_data[i] ^ burst_rw_mask[i]));
+        end
+        m_i2c_seq.i2c_sequential_byte_write(dev_addr, burst_addr, BURST_LEN, payload[0:BURST_LEN-1]);
+        #20us;
+        foreach (before_data[i]) begin
+            addr = burst_addr + i;
+            expected = is_in_allow_list(addr, entries.size(), entries) ? payload[i] : before_data[i];
+            mcu_byte_rd(addr[31:8], addr[7:0], mcu_rdata);
+            i2c_byte_rd(dev_addr, addr, i2c_rdata);
+            if ((mcu_rdata & burst_rw_mask[i]) !== (expected & burst_rw_mask[i]) ||
+                (i2c_rdata & burst_rw_mask[i]) !== (expected & burst_rw_mask[i]))
+                `uvm_error(get_type_name(), $sformatf("TC1 I2C%0d burst addr=%08h sent=%02h exp=%02h MCU=%02h I2C=%02h mask=%02h", addr_bits, addr, payload[i], expected, mcu_rdata, i2c_rdata, burst_rw_mask[i]))
+            mcu_byte_wr(addr[31:8], addr[7:0], before_data[i]);
+        end
+        set_i2c_scb_compare(1);
+        set_mcu_scb_compare(1);
+    endtask
+
+    virtual task verify_multi_allow_list_lock();
+        logic [31:0] lock_addr, protected_addr[$];
+        lock_addr = {m_host_top_cfg.access_blocking_page_addr_1, 8'h48};
+        protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_1, 8'h4C});
+        for (int b = 0; b <= 8'hFF - 8'h50; b++)
+            protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_1, 8'h50} + b);
+        for (int b = 0; b < 8'h4F; b++)
+            protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_2, 8'h00} + b);
+
+        mcu_rw_and_rw_after_lock_and_lock_w1s_check(lock_addr, 0, protected_addr, '{8'b0011_1111});
+    endtask : verify_multi_allow_list_lock
+endclass
