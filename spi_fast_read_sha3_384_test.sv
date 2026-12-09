@@ -20,9 +20,9 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         '{32'h1000_5300, 32'h1000_FFFF}
     };
 
-    typedef enum int {BOOT_LOG, AHB_DMA, CRC_REG, MCU_CTRL_REG, UART_REG, INT_CTRL, CRYPTO_REG, TIMER_REG} amba_region_e;
-    localparam int NUM_AMBA_REGIONS = int'(TIMER_REG) + 1;
-    localparam logic [31:0] AMBA_RANGES[NUM_AMBA_REGIONS][2] = '{
+    typedef enum int {BOOT_LOG, AHB_DMA, CRC_REG, MCU_CTRL_REG, UART_REG, INT_CTRL, CRYPTO_REG, TIMER_REG} non_tcon_region_e;
+    localparam int NUM_NON_TCON_REGIONS = int'(TIMER_REG) + 1;
+    localparam logic [31:0] NON_TCON_RANGES[NUM_NON_TCON_REGIONS][2] = '{
         '{32'h0020_0000, 32'h0020_0FFF},
         '{32'h0020_2000, 32'h0021_1FFF},
         '{32'h0021_2000, 32'h0021_2FFF},
@@ -37,7 +37,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     localparam int PAGE_45_RANGE = 7;
 
     logic [31:0] tcon_probe[$size(TCON_RANGES)];
-    logic [31:0] amba_probe[NUM_AMBA_REGIONS];
+    logic [31:0] non_tcon_probe[NUM_NON_TCON_REGIONS];
     logic [31:0] burst_addr;
     logic [7:0] burst_rw_mask[BURST_LEN];
 
@@ -125,7 +125,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     endtask
 
     local function bit is_probe_allowed(input logic [31:0] addr, input bit use_amba);
-        if (use_amba && addr inside {[32'h1001_A500:32'h1001_A7FF]})
+        if (addr inside {[32'h1001_A500:32'h1001_A7FF]})
             return 1'b0;
         if (!use_amba && addr inside {
             32'h1000_0216, [32'h1000_03A6:32'h1000_03B1],
@@ -176,8 +176,10 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
             mask = before_data ^ changed_data;
     endtask
 
-    local task randomize_amba_probe(input amba_region_e region_id, output logic [31:0] addr);
+    local task randomize_non_tcon_probe(input non_tcon_region_e region_id, output logic [31:0] addr);
         bit random_ok;
+        int data_bytes;
+        data_bytes = (region_id == MCU_CTRL_REG) ? 1 : 4;
         case (region_id)
             BOOT_LOG: begin
                 random_ok = boot_log_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
@@ -192,7 +194,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 addr = crc_set_n9.addr;
             end
             MCU_CTRL_REG: begin
-                random_ok = mcu_reg_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
+                random_ok = mcu_reg_set_n9.randomize() with { data_num == 1; byte_num == 1; };
                 addr = mcu_reg_set_n9.addr;
             end
             UART_REG: begin
@@ -211,32 +213,33 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 random_ok = timer_set_n9.randomize() with { data_num == 4; byte_num == 4; addr[1:0] == 0; };
                 addr = timer_set_n9.addr;
             end
-            default: `uvm_fatal(get_type_name(), "Unknown AMBA region")
+            default: `uvm_fatal(get_type_name(), "Unknown non-TCON region")
         endcase
         if (!random_ok || $isunknown(addr) ||
-            addr < AMBA_RANGES[region_id][0] || addr > AMBA_RANGES[region_id][1]-3)
-            `uvm_fatal(get_type_name(), $sformatf("Cannot randomize aligned word in %s", region_id.name()))
+            addr < NON_TCON_RANGES[region_id][0] || addr > NON_TCON_RANGES[region_id][1] - (data_bytes - 1))
+            `uvm_fatal(get_type_name(), $sformatf("Cannot randomize access in %s", region_id.name()))
     endtask
 
     local task select_probes(input bit select_burst);
         logic [31:0] candidate, mask;
-        bit found;
+        bit found, use_amba;
         set_mcu_scb_compare(0);
-        foreach (amba_probe[i]) begin
+        foreach (non_tcon_probe[i]) begin
+            use_amba = (i != MCU_CTRL_REG);
             found = 1'b0;
             repeat (MAX_PROBE_TRIES) begin
-                randomize_amba_probe(amba_region_e'(i), candidate);
-                if (!is_probe_allowed(candidate, 1'b1))
+                randomize_non_tcon_probe(non_tcon_region_e'(i), candidate);
+                if (!is_probe_allowed(candidate, use_amba))
                     continue;
-                probe_writable_bits(candidate, 1'b1, mask);
+                probe_writable_bits(candidate, use_amba, mask);
                 if (mask != 0) begin
-                    amba_probe[i] = candidate;
+                    non_tcon_probe[i] = candidate;
                     found = 1'b1;
                     break;
                 end
             end
             if (!found)
-                `uvm_fatal(get_type_name(), $sformatf("No writable AMBA probe for region index %0d", i))
+                `uvm_fatal(get_type_name(), $sformatf("No writable non-TCON probe for region index %0d", i))
         end
 
         foreach (tcon_probe[i]) begin
@@ -304,17 +307,16 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         `uvm_fatal(get_type_name(), $sformatf("No writable TCON probe in %08h-%08h", first_addr, last_addr))
     endtask
 
-    local task program_probe_entries(input bit use_amba, input bit hit);
+    local task program_probe_entries(input bit non_tcon, input bit hit);
         logic [31:0] probe_addrs[$];
         address_list_entry entries[];
         bit entry_uses_amba;
 
-        entry_uses_amba = hit ? use_amba : !use_amba;
         if (!hit)
-            probe_addrs.push_back(use_amba ? tcon_probe[0] : amba_probe[0]);
-        else if (use_amba) begin
-            foreach (amba_probe[i])
-                probe_addrs.push_back(amba_probe[i]);
+            probe_addrs.push_back(non_tcon ? tcon_probe[0] : non_tcon_probe[0]);
+        else if (non_tcon) begin
+            foreach (non_tcon_probe[i])
+                probe_addrs.push_back(non_tcon_probe[i]);
         end else begin
             foreach (tcon_probe[i]) begin
                 if (i != PAGE_45_RANGE)
@@ -324,6 +326,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
 
         entries = new[probe_addrs.size()];
         foreach (entries[i]) begin
+            entry_uses_amba = hit ? (non_tcon && i != MCU_CTRL_REG) : !non_tcon;
             entries[i] = new();
             entries[i].start_addr = probe_addrs[i];
             entries[i].end_addr = probe_addrs[i] + (entry_uses_amba ? 3 : 0);
@@ -331,30 +334,30 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         i2c_allow_list_config(entries.size(), entries);
     endtask
 
-    local task check_list_access(input logic [6:0] dev_addr, input bit use_amba);
+    local task check_list_access(input logic [6:0] dev_addr, input bit non_tcon);
         force_eff_mcu_debug_en(1'b0);
-        program_probe_entries(use_amba, 1'b1);
-        check_probe_group(dev_addr, use_amba, 1'b1, "TC2 HIT DEBUG=0");
+        program_probe_entries(non_tcon, 1'b1);
+        check_probe_group(dev_addr, non_tcon, 1'b1, "TC2 HIT DEBUG=0");
 
-        program_probe_entries(use_amba, 1'b0);
-        check_probe_group(dev_addr, use_amba, 1'b0, "TC2 MISS DEBUG=0");
+        program_probe_entries(non_tcon, 1'b0);
+        check_probe_group(dev_addr, non_tcon, 1'b0, "TC2 MISS DEBUG=0");
         force_eff_mcu_debug_en(1'b1);
-        check_probe_group(dev_addr, use_amba, 1'b0, "TC2 MISS DEBUG=1");
+        check_probe_group(dev_addr, non_tcon, 1'b0, "TC2 MISS DEBUG=1");
     endtask
 
-    local task check_default_access(input logic [6:0] dev_addr, input bit use_amba);
+    local task check_default_access(input logic [6:0] dev_addr, input bit non_tcon);
         force_eff_mcu_debug_en(1'b1);
-        check_probe_group(dev_addr, use_amba, 1'b1, "TC3 DEBUG=1");
+        check_probe_group(dev_addr, non_tcon, 1'b1, "TC3 DEBUG=1");
         force_eff_mcu_debug_en(1'b0);
-        check_probe_group(dev_addr, use_amba, 1'b0, "TC3 DEBUG=0");
+        check_probe_group(dev_addr, non_tcon, 1'b0, "TC3 DEBUG=0");
     endtask
 
     local task check_probe_group(
-        input logic [6:0] dev_addr, input bit use_amba, input bit write_allowed, input string label
+        input logic [6:0] dev_addr, input bit non_tcon, input bit write_allowed, input string label
     );
-        if (use_amba) begin
-            foreach (amba_probe[i])
-                check_single_probe(dev_addr, amba_probe[i], 1'b1, write_allowed, label);
+        if (non_tcon) begin
+            foreach (non_tcon_probe[i])
+                check_single_probe(dev_addr, non_tcon_probe[i], (i != MCU_CTRL_REG), write_allowed, label);
         end else begin
             foreach (tcon_probe[i]) begin
                 if (i != PAGE_45_RANGE)
