@@ -19,7 +19,6 @@ class mcu_i2c0_mst_rw_test extends host_mcu_i2c_base_test;
         logic [7:0] write_data[$];
         logic [7:0] read_data[$];
         logic [31:0] burst_addr;
-        logic [7:0] prenack_cfg;
         int burst_len;
         int speed_option;
 
@@ -30,16 +29,6 @@ class mcu_i2c0_mst_rw_test extends host_mcu_i2c_base_test;
         slv_dev_addr = m_host_top_cfg.eeprom_i2c_slv_dev_addr;
         mcu_sel = 0;
         mcu_i2c_test_preset(mcu_sel, "MASTER");
-
-        // MODIFY: Enable I2C0 master pre-NACK; preserve DMA controls and write zero to clear-command bits.
-        mcu_reg_rd(m_host_top_cfg.mcu_reg_page_addr_1, 8'h1B, prenack_cfg);
-        prenack_cfg = (prenack_cfg & 8'h70) | 8'h80;
-        `uvm_info(get_type_name(), $sformatf("Enable I2C0 master pre-NACK: offset=0x1B, write=0x%02h", prenack_cfg), UVM_LOW)
-        mcu_reg_wr(m_host_top_cfg.mcu_reg_page_addr_1, 8'h1B, prenack_cfg);
-        mcu_reg_rd(m_host_top_cfg.mcu_reg_page_addr_1, 8'h1B, prenack_cfg);
-        `uvm_info(get_type_name(), $sformatf("I2C0 pre-NACK enable readback: offset=0x1B, data=0x%02h, enable=%0b", prenack_cfg, prenack_cfg[7]), UVM_LOW)
-        if (prenack_cfg[7] !== 1'b1)
-            `uvm_fatal("MCU_I2C_PRENACK", "I2C0 master pre-NACK enable did not read back as 1")
 
         if ($test$plusargs("scl_spd=")) begin
             if (!$value$plusargs("scl_spd=%d", speed_option) || speed_option < 0 || speed_option > 5)
@@ -175,8 +164,9 @@ class mcu_i2c0_mst_rw_test extends host_mcu_i2c_base_test;
         `uvm_info(get_type_name(), $sformatf("TX device address (read bit) for mcu_sel=%0d", mcu_sel), UVM_LOW)
         write_mcu_i2c_tx_data(mcu_sel, {slv_dev_addr, 1'b1});
         if (data.size() == 1) begin
-            `uvm_info(get_type_name(), $sformatf("Setting config reg (master, repeat start, ACK, pre-NACK) for single-byte read for mcu_sel=%0d", mcu_sel), UVM_LOW)
-            write_mcu_i2c_config_reg(mcu_sel, 8'hDE);
+            // MODIFY-1: Keep ACK disabled so the first received byte waits at its ACK boundary.
+            `uvm_info(get_type_name(), $sformatf("Single-byte RX: master, WAIT active, ACK=0, pre-NACK=0; wait for RXDATA before STOP for mcu_sel=%0d", mcu_sel), UVM_LOW)
+            write_mcu_i2c_config_reg(mcu_sel, 8'h0E);
         end else begin
             `uvm_info(get_type_name(), $sformatf("Setting config reg (conf[1]: master, conf[4]: repeat start, conf[6]: ACK) for mcu_sel=%0d", mcu_sel), UVM_LOW)
             write_mcu_i2c_config_reg(mcu_sel, 8'h5E);
@@ -187,12 +177,6 @@ class mcu_i2c0_mst_rw_test extends host_mcu_i2c_base_test;
         foreach (data[i]) begin
             `uvm_info(get_type_name(), $sformatf("Polling RX FIFO full status (2nd RX FIFO is full), data[%0d] for mcu_sel=%0d", i, mcu_sel), UVM_LOW)
             polling_mcu_i2c_status_reg(mcu_sel, 3, 1'b1);
-
-            // MODIFY: Keep pre-NACK armed until the ninth clock while requesting STOP.
-            if (data.size() == 1) begin
-                `uvm_info(get_type_name(), $sformatf("Setting STOP with ACK/pre-NACK preserved (config=0xEE) before reading single-byte RXDATA for mcu_sel=%0d", mcu_sel), UVM_LOW)
-                write_mcu_i2c_config_reg(mcu_sel, 8'hEE);
-            end
 
             // Arm the final NACK before popping the penultimate byte from Q2.
             if (data.size() > 1 && i == data.size() - 2) begin
@@ -205,11 +189,9 @@ class mcu_i2c0_mst_rw_test extends host_mcu_i2c_base_test;
             #1us;
         end
 
-        // MODIFY: The single-byte STOP was requested with pre-NACK preserved above.
-        if (data.size() > 1) begin
-            `uvm_info(get_type_name(), $sformatf("Setting config reg (conf[1]: master mode, conf[5]: STOP bit) for mcu_sel=%0d", mcu_sel), UVM_LOW)
-            write_mcu_i2c_config_reg(mcu_sel, 8'h2E);
-        end
+        // MODIFY-2: RXDATA has been consumed. STOP releases the single-byte ACK wait with ACK=0.
+        `uvm_info(get_type_name(), $sformatf("Setting config reg (master, STOP=1, ACK=0) after RXDATA read for mcu_sel=%0d", mcu_sel), UVM_LOW)
+        write_mcu_i2c_config_reg(mcu_sel, 8'h2E);
         #1us;
         `uvm_info(get_type_name(), $sformatf("Polling for STOP (conf[5]) finish for mcu_sel=%0d", mcu_sel), UVM_LOW)
         polling_mcu_i2c_config_reg(mcu_sel, 5, 1'b0);
