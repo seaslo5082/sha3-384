@@ -37,3 +37,42 @@
 // Example: With bits [5:3] of 0x1000_0216 known to be 3'b111, try clearing them and expect the write to be blocked.
 // check_i2c_write_readback(slv_dev_addr, 32'h1000_0216, 32'h0000_0000,
 //                          1'b0, 1'b0, 32'h0000_0038, 32'h0000_0038);
+
+
+
+1: begin
+    `uvm_info(get_type_name(), "TC1: Page 45 in test mode", UVM_LOW)
+    force_allow_list_and_gpio_prot_enable(.i2c_en(0), .aux_en(0), .gpio_en(0));
+
+    set_mcu_scb_compare(0);
+    set_allow_test_entry(1'b1);
+    select_tcon_probe(PAGE_45_RANGE, bit'($urandom_range(1, 0)));
+    set_mcu_scb_compare(1);
+
+    // MODIFY: I2C32，ENTRY=0 時預期擋寫，仍檢查讀取。
+    // MODIFY: In I2C32 mode, expect writes to be blocked at ENTRY=0 and still check reads.
+    set_allow_test_entry(1'b0);
+    force_eff_mcu_debug_en(1'b0);
+    check_single_probe(dev32, tcon_probe[PAGE_45_RANGE],
+                       tcon_use_amba[PAGE_45_RANGE], 1'b0, "TC1 I2C32 ENTRY=0");
+
+    // MODIFY: 打開 ENTRY，用同一個位址與寬度驗兩種 I2C 位址模式。
+    // MODIFY: Enable ENTRY and check both I2C address modes with the same address and width.
+    force_eff_mcu_debug_en(1'b1);
+    set_allow_test_entry(1'b1);
+    force_eff_mcu_debug_en(1'b0);
+    check_single_probe(dev32, tcon_probe[PAGE_45_RANGE],
+                       tcon_use_amba[PAGE_45_RANGE], 1'b1, "TC1 I2C32 ENTRY=1");
+
+    set_i2c_16bit_mode(dev16);
+    check_single_probe(dev16, tcon_probe[PAGE_45_RANGE],
+                       tcon_use_amba[PAGE_45_RANGE], 1'b1, "TC1 I2C16 ENTRY=1");
+
+    // MODIFY: 保持 I2C16，關掉 ENTRY 後再驗一次擋寫。
+    // MODIFY: Stay in I2C16 mode, clear ENTRY, and verify that writes are blocked again.
+    force_eff_mcu_debug_en(1'b1);
+    set_allow_test_entry(1'b0);
+    force_eff_mcu_debug_en(1'b0);
+    check_single_probe(dev16, tcon_probe[PAGE_45_RANGE],
+                       tcon_use_amba[PAGE_45_RANGE], 1'b0, "TC1 I2C16 ENTRY=0");
+end
