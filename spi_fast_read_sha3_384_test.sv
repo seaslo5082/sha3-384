@@ -1,189 +1,150 @@
-class gpio_prot_en_test extends host_i2c_base_test;
-    `uvm_component_utils(gpio_prot_en_test)
+virtual task mcu_i2c_master_read_and_compare(
+    bit [2:0] mcu_sel, logic [6:0] slv_dev_addr,
+    logic [31:0] addr, logic i2c_32bit_addr,
+    logic [7:0] data[], bit [2:0] scl_spd
+);
+    int byte_count;
+    logic [23:0] reg_page;
+    logic [7:0] status_offset, cfg_offset, int_flag_offset;
+    logic [7:0] status, cfg_val, int_flag;
+    time deadline;
 
-    typedef struct packed {
-        logic [23:0] page_addr;
-        bit [7:0] first_offset;
-        bit [7:0] last_offset;
-        bit i2c_entry_override;
-    } gpio_range_t;
+    byte_count = data.size();
+    if (byte_count < 1 || byte_count > 16 || i2c_32bit_addr !== 1'b0) begin
+        `uvm_fatal("MCU_I2C_MASTER", $sformatf("Expected 16-bit address and 1..16 bytes, mode=%b count=%0d", i2c_32bit_addr, byte_count))
+        return;
+    end
 
-    gpio_range_t gpio_ranges[6];
-    logic [7:0] expected_bytes[bit [31:0]];
-    int shard;
-
-    function new(string name, uvm_component parent);
-        super.new(name, parent);
-    endfunction
-
-    // Preserve the pin-control and reserved bits in byte and AMBA accesses.
-    local function bit [7:0] gpio_rw_mask(input bit [31:0] addr);
-        case (addr)
-            {m_host_top_cfg.dig_reg_page_addr_0,    8'h1C}: return 8'h38;
-            {m_host_top_cfg.test_mode_page_addr_0, 8'hAF}: return 8'hD1;
-            {m_host_top_cfg.test_mode_page_addr_1, 8'h0B}: return 8'h03;
-            default:                                      return 8'hFF;
-        endcase
-    endfunction
-
-    // Program the actual ENTRY bit with DEBUG enabled, then apply the tested DEBUG value.
-    local task set_gpio_protection_config(input bit debug_en, input bit protect_en, input bit entry_en);
-        logic [7:0] ctrl_low, ctrl_high;
-
-        force_eff_mcu_debug_en(1'b1);
-        force_allow_list_and_gpio_prot_enable(1'b0, 1'b0, protect_en);
-        mcu_reg_rd_host(m_host_top_cfg.access_blocking_page_addr_1, 8'h03, ctrl_high);
-        ctrl_high[3] = entry_en;
-        mcu_reg_wr_host(m_host_top_cfg.access_blocking_page_addr_1, 8'h03, ctrl_high);
-        force_eff_mcu_debug_en(debug_en);
-        mcu_reg_rd_host(m_host_top_cfg.access_blocking_page_addr_1, 8'h00, ctrl_low);
-        mcu_reg_rd_host(m_host_top_cfg.access_blocking_page_addr_1, 8'h03, ctrl_high);
-        if (ctrl_low[2] !== protect_en || ctrl_high[3] !== entry_en)
-            `uvm_fatal("GPIO_PROT_CFG",
-                $sformatf("GPIO_PROT_EN exp=%0b read=%0b ALLOW_TEST_ENTRY exp=%0b read=%0b",
-                          protect_en, ctrl_low[2], entry_en, ctrl_high[3]))
-    endtask
-
-    // Capture a byte baseline through MCU before checking the three I2C access paths.
-    local task capture_gpio_baseline();
-        logic [31:0] addr;
-        logic [7:0] data;
-        int unsigned byte_index;
-
-        byte_index = 0;
-        foreach (gpio_ranges[i]) begin
-            for (int unsigned offset = gpio_ranges[i].first_offset;
-                 offset <= gpio_ranges[i].last_offset; offset++, byte_index++) begin
-                // Match the aligned word's shard in run_gpio_prot_case.
-                if (shard >= 0 && int'((byte_index / 4) % 4) != shard)
-                    continue;
-                addr = {gpio_ranges[i].page_addr, offset[7:0]};
-                data = 'x;
-                mcu_reg_rd_host(addr[31:8], addr[7:0], data);
-                if ($isunknown(data & gpio_rw_mask(addr)))
-                    `uvm_fatal("GPIO_PROT_BASELINE", $sformatf("Unknown baseline at 0x%08h: 0x%02h", addr, data))
-                expected_bytes[addr] = data & gpio_rw_mask(addr);
-            end
+    // MODIFY-1: Only register addresses depend on the instance.
+    reg_page = (mcu_sel < 2) ? m_host_top_cfg.mcu_reg_page_addr_1 : m_host_top_cfg.mcu_reg_page_addr_2;
+    case (mcu_sel)
+        0: status_offset = 8'h11;
+        1: status_offset = 8'h21;
+        2: status_offset = 8'h0C;
+        3: status_offset = 8'h1C;
+        4: status_offset = 8'h2A;
+        default: begin
+            `uvm_fatal("MCU_I2C_MASTER", $sformatf("Unknown mcu_sel=%0d", mcu_sel))
+            return;
         end
-    endtask
+    endcase
+    cfg_offset = status_offset - 8'd1;
+    int_flag_offset = status_offset + 8'd2;
+    `uvm_info(get_type_name(), $sformatf("MCU I2C master READ START sel=%0d dev=%02h addr=%04h count=%0d speed=%0d data=%p", mcu_sel, slv_dev_addr, addr[15:0], byte_count, scl_spd, data), UVM_LOW)
+    `uvm_info(get_type_name(), $sformatf("CFG=%08h STATUS=%08h INT=%08h", {reg_page,cfg_offset}, {reg_page,status_offset}, {reg_page,int_flag_offset}), UVM_LOW)
 
-    // All four bytes of a word share the same shard in MCU and I2C byte/AMBA accesses.
-    local task run_gpio_prot_case(input logic [6:0] dev_addr, input bit i2c_32bit,
-                                  input bit debug_en, input bit protect_en, input bit entry_en);
-        bit mcu_write_allowed, i2c_write_allowed;
-        int unsigned word_index;
-        logic [31:0] addr, word_addr;
-        logic [31:0] before_word, word_mask;
-        logic [7:0] before_byte, byte_mask;
+    mcu_set_i2c_scl_spd(mcu_sel, scl_spd);
+    `uvm_info(get_type_name(), "Setting master mode", UVM_LOW)
+    write_mcu_i2c_config_reg_bits(mcu_sel, 8'h02, 8'h02);
 
-        set_gpio_protection_config(debug_en, protect_en, entry_en);
-        mcu_write_allowed = debug_en || !protect_en;
-        word_index = 0;
-        `uvm_info("GPIO_PROT", $sformatf("I2C_ADDR_BITS=%0d DEBUG=%0b PROTECT=%0b ENTRY=%0b SHARD=%0d",
-                    i2c_32bit ? 32 : 16, debug_en, protect_en, entry_en, shard), UVM_LOW)
+    `uvm_info(get_type_name(), "TX SLA+W, polling TX Q1 empty", UVM_LOW)
+    write_mcu_i2c_tx_data(mcu_sel, {slv_dev_addr,1'b0});
+    #1us;
+    polling_mcu_i2c_status_reg(mcu_sel, 5, 1'b1);
 
-        foreach (gpio_ranges[i]) begin
-            i2c_write_allowed = mcu_write_allowed || (gpio_ranges[i].i2c_entry_override && entry_en);
-            for (int unsigned offset = gpio_ranges[i].first_offset;
-                 offset <= gpio_ranges[i].last_offset; offset += 4, word_index++) begin
-                if (shard >= 0 && int'(word_index % 4) != shard)
-                    continue;
+    `uvm_info(get_type_name(), $sformatf("TX addr[15:8]=%02h, polling TX Q1 empty", addr[15:8]), UVM_LOW)
+    write_mcu_i2c_tx_data(mcu_sel, addr[15:8]);
+    #1us;
+    polling_mcu_i2c_status_reg(mcu_sel, 5, 1'b1);
 
-                word_addr = {gpio_ranges[i].page_addr, offset[7:0]};
-                for (int unsigned lane = 0; lane < 4; lane++) begin
-                    addr = word_addr + lane;
-                    byte_mask = gpio_rw_mask(addr);
-                    if (i2c_32bit) begin
-                        before_byte = expected_bytes[addr];
-                        check_mcu_write_readback(addr, {24'h0, ~before_byte}, 1'b0,
-                            mcu_write_allowed, {24'h0, byte_mask}, {24'h0, before_byte});
-                        if (mcu_write_allowed)
-                            expected_bytes[addr] = ~before_byte & byte_mask;
-                    end
+    `uvm_info(get_type_name(), $sformatf("TX addr[7:0]=%02h, polling TX Q1/Q2 empty", addr[7:0]), UVM_LOW)
+    write_mcu_i2c_tx_data(mcu_sel, addr[7:0]);
+    #1us;
+    polling_mcu_i2c_status_reg(mcu_sel, 5, 1'b1);
+    polling_mcu_i2c_status_reg(mcu_sel, 4, 1'b1);
 
-                    // Check the pre-write read in every state and always attempt a different value.
-                    before_byte = expected_bytes[addr];
-                    check_i2c_write_readback(dev_addr, addr, {24'h0, ~before_byte}, 1'b0,
-                        i2c_write_allowed, {24'h0, byte_mask}, {24'h0, before_byte});
-                    if (i2c_write_allowed)
-                        expected_bytes[addr] = ~before_byte & byte_mask;
-                    before_word[8*lane +: 8] = expected_bytes[addr];
-                    word_mask[8*lane +: 8] = byte_mask;
+    `uvm_info(get_type_name(), "Request repeated START", UVM_LOW)
+    write_mcu_i2c_config_reg(mcu_sel, 8'h1E);
+    #1us;
+    polling_mcu_i2c_status_reg(mcu_sel, 5, 1'b1);
+    if (byte_count == 2) begin
+        `uvm_info(get_type_name(), "Clear previous ACK interrupt", UVM_LOW)
+        mcu_i2c_int_clear(mcu_sel, 8'h04);
+    end
+    `uvm_info(get_type_name(), $sformatf("TX SLA+R=%02h sel=%0d", {slv_dev_addr,1'b1}, mcu_sel), UVM_LOW)
+    write_mcu_i2c_tx_data(mcu_sel, {slv_dev_addr,1'b1});
+
+    // MODIFY-2: Do not overwrite RESTART while still in the write phase.
+    deadline = $time + time'(1ms);
+    do begin
+        mcu_reg_rd(reg_page, status_offset, status);
+        if (status[6] !== 1'b1 && $time >= deadline) begin
+            mcu_reg_rd(reg_page, cfg_offset, cfg_val);
+            mcu_reg_rd(reg_page, int_flag_offset, int_flag);
+            `uvm_fatal("MCU_I2C_MASTER", $sformatf("READ_PHASE timeout sel=%0d count=%0d STATUS@%08h=%02h CFG=%02h INT=%02h", mcu_sel, byte_count, {reg_page,status_offset}, status, cfg_val, int_flag))
+            return;
+        end
+    end while (status[6] !== 1'b1);
+    `uvm_info(get_type_name(), $sformatf("READ_PHASE sel=%0d STATUS=%02h count=%0d", mcu_sel, status, byte_count), UVM_LOW)
+
+    if (byte_count == 1) begin
+        `uvm_info(get_type_name(), "Single-byte pre-NACK", UVM_LOW)
+        write_mcu_i2c_config_reg(mcu_sel, 8'hCE);
+    end else begin
+        `uvm_info(get_type_name(), "Burst enable ACK", UVM_LOW)
+        write_mcu_i2c_config_reg(mcu_sel, 8'h4E);
+        if (byte_count == 2) begin
+            `uvm_info(get_type_name(), "Waiting for ACK flag in read phase", UVM_LOW)
+            deadline = $time + time'(1ms);
+            do begin
+                mcu_reg_rd(reg_page, int_flag_offset, int_flag);
+                if (int_flag[2] !== 1'b1 && $time >= deadline) begin
+                    mcu_reg_rd(reg_page, status_offset, status);
+                    mcu_reg_rd(reg_page, cfg_offset, cfg_val);
+                    `uvm_fatal("MCU_I2C_MASTER", $sformatf("ACK timeout sel=%0d STATUS=%02h CFG=%02h INT=%02h", mcu_sel, status, cfg_val, int_flag))
+                    return;
                 end
+            end while (int_flag[2] !== 1'b1);
+            `uvm_info(get_type_name(), "Two-byte pre-NACK", UVM_LOW)
+            write_mcu_i2c_config_reg(mcu_sel, 8'hCE);
+        end
+    end
 
-                // MODIFY: AMBA is a separate transaction and only runs with 32-bit I2C addresses.
-                if (i2c_32bit) begin
-                    check_i2c_write_readback(dev_addr, word_addr, ~before_word, 1'b1,
-                        i2c_write_allowed, word_mask, before_word);
-                    if (i2c_write_allowed) begin
-                        for (int unsigned lane = 0; lane < 4; lane++)
-                            expected_bytes[word_addr + lane] =
-                                ~before_word[8*lane +: 8] & word_mask[8*lane +: 8];
-                    end
-                end
+    foreach (data[i]) begin
+        `uvm_info(get_type_name(), $sformatf("Polling RX Q2 full data[%0d] sel=%0d", i, mcu_sel), UVM_LOW)
+        deadline = $time + time'(1ms);
+        do begin
+            mcu_reg_rd(reg_page, status_offset, status);
+            if (status[3] !== 1'b1 && $time >= deadline) begin
+                mcu_reg_rd(reg_page, cfg_offset, cfg_val);
+                mcu_reg_rd(reg_page, int_flag_offset, int_flag);
+                `uvm_fatal("MCU_I2C_MASTER", $sformatf("RX timeout sel=%0d index=%0d count=%0d STATUS@%08h=%02h CFG=%02h INT=%02h", mcu_sel, i, byte_count, {reg_page,status_offset}, status, cfg_val, int_flag))
+                return;
             end
+        end while (status[3] !== 1'b1);
+        `uvm_info(get_type_name(), $sformatf("Reading RX data[%0d] expected=%02h sel=%0d", i, data[i], mcu_sel), UVM_LOW)
+        read_mcu_i2c_rx_data_compare(mcu_sel, data[i]);
+        if (byte_count >= 3 && i == byte_count - 3) begin
+            `uvm_info(get_type_name(), $sformatf("Prepare pre-NACK after data[%0d]", i), UVM_LOW)
+            write_mcu_i2c_config_reg(mcu_sel, 8'hCE);
         end
-    endtask
+    end
 
-    virtual task run_phase(uvm_phase phase);
-        logic [6:0] dev_addr;
-        bit saved_addr_mode;
-
-        super.run_phase(phase);
-        phase.raise_objection(this);
-        saved_addr_mode = m_host_top_cfg.i2c_32bit_addr_mode;
-
-        // MODIFY: Both I2C regions and the single MCU region use these remapped ranges.
-        gpio_ranges = '{
-            '{m_host_top_cfg.dig_reg_page_addr_0,    8'h1C, 8'h1F, 1'b1},
-            '{24'h1000_03,                          8'hA8, 8'hB3, 1'b1},
-            '{m_host_top_cfg.test_mode_page_addr_0, 8'h44, 8'h4B, 1'b1},
-            '{m_host_top_cfg.test_mode_page_addr_0, 8'h50, 8'h57, 1'b1},
-            '{m_host_top_cfg.test_mode_page_addr_0, 8'hAC, 8'hCB, 1'b1},
-            '{m_host_top_cfg.test_mode_page_addr_1, 8'h00, 8'h0F, 1'b0}
-        };
-        foreach (gpio_ranges[i]) begin
-            if ($isunknown(gpio_ranges[i].page_addr) ||
-                gpio_ranges[i].first_offset[1:0] != 2'b00 ||
-                gpio_ranges[i].last_offset[1:0] != 2'b11)
-                `uvm_fatal("GPIO_PROT_CFG", $sformatf("Invalid GPIO range %0d", i))
+    // MODIFY-3: Keep STOP timing, capture register values on failure.
+    `uvm_info(get_type_name(), $sformatf("Request STOP sel=%0d count=%0d", mcu_sel, byte_count), UVM_LOW)
+    write_mcu_i2c_config_reg(mcu_sel, 8'h2E);
+    deadline = $time + time'(1ms);
+    do begin
+        mcu_reg_rd(reg_page, cfg_offset, cfg_val);
+        if (cfg_val[1] !== 1'b0 && $time >= deadline) begin
+            mcu_reg_rd(reg_page, status_offset, status);
+            mcu_reg_rd(reg_page, int_flag_offset, int_flag);
+            `uvm_fatal("MCU_I2C_MASTER", $sformatf("STOP timeout sel=%0d count=%0d CFG@%08h=%02h STATUS=%02h INT=%02h", mcu_sel, byte_count, {reg_page,cfg_offset}, cfg_val, status, int_flag))
+            return;
         end
+    end while (cfg_val[1] !== 1'b0);
 
-        // MODIFY: Randomize one shard per simulation unless explicitly selected.
-        if (!$value$plusargs("GPIO_SHARD=%d", shard))
-            shard = int'($urandom_range(3, 0));
-        if (!(shard inside {[-1:3]}))
-            `uvm_fatal("GPIO_PROT_CFG", "GPIO_SHARD must be -1 for all addresses or 0 through 3")
-
-        // MODIFY: Page 45 uses normal initialization. ENTRY is controlled through its register.
-        mcu_test_preset();
-        m_host_top_cfg.i2c_32bit_addr_mode = 1'b1;
-        i2c_test_preset();
-        rand_i2c_ffm_dev_addr(dev_addr);
-        #100us;
-
-        set_mcu_scb_compare(0);
-        set_gpio_protection_config(1'b1, 1'b0, 1'b0);
-        capture_gpio_baseline();
-
-        for (int addr_bits = 32; addr_bits >= 16; addr_bits -= 16) begin
-            if (addr_bits == 16) begin
-                m_host_top_cfg.i2c_32bit_addr_mode = 1'b0;
-                set_i2c_16bit_in_32bit_addr();
-                dev_addr = m_host_top_cfg.hw_i2c_slv_dev_addr_0;
-            end
-            for (int unsigned state = 0; state < 8; state++)
-                run_gpio_prot_case(dev_addr, addr_bits == 32, state[2], state[1], state[0]);
-        end
-
-        set_gpio_protection_config(1'b1, 1'b0, 1'b0);
-        if (saved_addr_mode) begin
-            m_host_top_cfg.i2c_32bit_addr_mode = 1'b1;
-            i2c_test_preset();
-        end
-        set_i2c_scb_compare(1);
-        set_mcu_scb_compare(1);
-        release_eff_mcu_debug_en();
-        phase.drop_objection(this);
-    endtask
-endclass : gpio_prot_en_test
+    `uvm_info(get_type_name(), "Polling I2C idle after STOP", UVM_LOW)
+    polling_mcu_i2c_status_reg(mcu_sel, 0, 1'b1);
+    mcu_reg_rd(reg_page, status_offset, status);
+    if (status[1:0] !== 2'b01) begin
+        `uvm_fatal("MCU_I2C_MASTER", $sformatf("Not idle sel=%0d STATUS=%02h", mcu_sel, status))
+        return;
+    end
+    if (status[3:2] !== 2'b00) begin
+        `uvm_error("MCU_I2C_MASTER", $sformatf("Unexpected RX data sel=%0d count=%0d STATUS=%02h", mcu_sel, byte_count, status))
+        return;
+    end
+    trigger_cov_host_and_mcu();
+    `uvm_info(get_type_name(), $sformatf("mcu_i2c_master_read END sel=%0d count=%0d", mcu_sel, byte_count), UVM_LOW)
+endtask
