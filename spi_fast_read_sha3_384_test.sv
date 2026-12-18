@@ -112,12 +112,13 @@ virtual task mcu_i2c_master_read_and_compare(
                 return;
             end
         end while (status[3] !== 1'b1);
-        `uvm_info(get_type_name(), $sformatf("Reading RX data[%0d] expected=%02h sel=%0d", i, data[i], mcu_sel), UVM_LOW)
-        read_mcu_i2c_rx_data_compare(mcu_sel, data[i]);
-        if (byte_count >= 3 && i == byte_count - 3) begin
-            `uvm_info(get_type_name(), $sformatf("Prepare pre-NACK after data[%0d]", i), UVM_LOW)
+        // MODIFY-4: Arm pre-NACK at penultimate RX Q2 full, before popping RXDATA.
+        if (byte_count >= 3 && i == byte_count - 2) begin
+            `uvm_info(get_type_name(), $sformatf("Arm pre-NACK before RX pop index=%0d", i), UVM_LOW)
             write_mcu_i2c_config_reg(mcu_sel, 8'hCE);
         end
+        `uvm_info(get_type_name(), $sformatf("Reading RX data[%0d] expected=%02h sel=%0d", i, data[i], mcu_sel), UVM_LOW)
+        read_mcu_i2c_rx_data_compare(mcu_sel, data[i]);
     end
 
     // MODIFY-3: Keep STOP timing, capture register values on failure.
