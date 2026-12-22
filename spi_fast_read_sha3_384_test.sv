@@ -1,97 +1,85 @@
-lbit check_touch;
-int touch_check_us;
+// Replace run_i2c_rw_test inside host_arbiter_base_test.
+// amba_arbiter_test: run_i2c_rw_test(.include_i2c16(1'b1));
+// Keep the existing i2c_test_preset() before the parallel fork.
+// Non-TCON branches are copied from arbiter_tasks_update.svh; retain any newer local versions.
+virtual task run_i2c_rw_test(
+    input arb_i2c_target_e target = ARB_I2C_TCON,
+    input bit stress_en = 0,
+    input int unsigned repeat_count = 100,
+    input bit include_i2c16 = 0
+);
+    logic [31:0] addr_q[$];
+    logic [31:0] addr;
+    logic [6:0] dev_addr;
+    bit saved_mode;
+    int unsigned loops, count;
+    loops = arb_iterations(stress_en, repeat_count);
 
-check_touch = $value$plusargs("I2C_OVER_SPI_TOUCH_CHECK_US=%d", touch_check_us);
+    saved_mode = m_host_top_cfg.i2c_32bit_addr_mode;
+    if (target == ARB_I2C_TCON) begin
+        if (include_i2c16 && !saved_mode) begin
+            m_host_top_cfg.i2c_32bit_addr_mode = 1'b1;
+            i2c_test_preset();
+        end
+        for (int i = 'h00; i <= 'h17; i++)
+            addr_q.push_back({24'h10001C, 8'(i)});
+        for (int i = 'h6C; i <= 'hFB; i++)
+            addr_q.push_back({24'h10001C, 8'(i)});
+        if (!amba_to_reg_set.randomize())
+            `uvm_fatal("ARB_I2C", "amba_to_reg_set randomize failed")
+    end
 
-if (check_touch) begin
-    if ($isunknown(touch_check_us) || touch_check_us <= 0)
-        `uvm_fatal("I2C_SPI_TOUCH", "I2C_OVER_SPI_TOUCH_CHECK_US must be positive")
+    for (int unsigned iter = 0; iter < loops; iter++) begin
+        case (target)
+            ARB_I2C_TCON: begin
+                addr_q.shuffle();
+                count = 5;
+                dev_addr = slv_dev_addr;
+                if (include_i2c16) rand_i2c_ffm_dev_addr(dev_addr);
 
-    mcu_test_preset();
-    m_host_top_cfg.use_i2c_over_spi_tmcu = 1'b1;
-end else begin
-    mcu_test_preset(0, 0, 1);
-end
-
-if (check_touch) begin
-    bit window_done = 0;
-    bit touch_failed = 0;
-
-    fork
-        begin
-            wait (window_done || (BDAccIf.ic2_over_spi_en_touch !== 1'b0));
-            if (BDAccIf.ic2_over_spi_en_touch !== 1'b0) begin
-                touch_failed = 1;
-                `uvm_error("I2C_SPI_TOUCH",
-                           $sformatf("addr=0x%08h ic2_over_spi_en_touch=%b at %0t, expected 0",
-                                     addr, BDAccIf.ic2_over_spi_en_touch, $time))
+                for (int pass_idx = 0; pass_idx < (include_i2c16 ? 2 : 1); pass_idx++) begin
+                    if (pass_idx == 1) begin
+                        m_host_top_cfg.i2c_32bit_addr_mode = 1'b0;
+                        set_i2c_16bit_in_32bit_addr();
+                        dev_addr = m_host_top_cfg.hw_i2c_slv_dev_addr_0;
+                    end
+                    `uvm_info("ARB_I2C", $sformatf("iter=%0d/%0d I2C%0d dev=%02h addr=%p", iter+1, loops, m_host_top_cfg.i2c_32bit_addr_mode ? 32 : 16, dev_addr, addr_q[0:4]), UVM_LOW)
+                    for (int i = 0; i < count; i++) begin
+                        m_i2c_seq.i2c_byte_write(dev_addr, addr_q[i], 8'($urandom));
+                        #($urandom_range(15, 5) * 1us);
+                    end
+                    for (int i = 0; i < count; i++) begin
+                        m_i2c_seq.i2c_byte_read(dev_addr, addr_q[i]); // I2C SCB
+                        #($urandom_range(15, 5) * 1us);
+                    end
+                end
+                if (include_i2c16 && (saved_mode || iter + 1 < loops)) begin
+                    m_host_top_cfg.i2c_32bit_addr_mode = 1'b1;
+                    i2c_test_preset();
+                end
             end
-        end
-        begin
-            #0; // Arm the monitor before issuing the write.
-            i2c_over_spi_adr_write(addr, reg_set.data, reg_set.data_word,
-                                  m_host_top_cfg.use_i2c_over_spi_tmcu);
-            #(touch_check_us * 1us);
-            window_done = 1;
-        end
-    join
-
-    if (!touch_failed)
-        `uvm_info("I2C_SPI_TOUCH", "PASS: ic2_over_spi_en_touch stayed low", UVM_LOW)
-
-    phase.drop_objection(this);
-    return;
-end
-
-wire ic2_over_spi_en_touch;
-assign ic2_over_spi_en_touch =
-    $root.system.i_NT71801.ip1_grp_tcon.i1_apr_top.i00_host_top.u_host_if.u_ddc_ii_slv.u_ddctop0.ic2_over_spi_en_touch;
-
-
-
-string mbist_protect_arg;
-bit    check_jira_mbist;
-bit    mbist_protect_en;
-
-check_jira_mbist = $value$plusargs("MBIST_PROTECT_EN=%s", mbist_protect_arg);
-if (check_jira_mbist) begin
-    case (mbist_protect_arg)
-        "0": mbist_protect_en = 1'b0;
-        "1": mbist_protect_en = 1'b1;
-        default: `uvm_fatal("MBIST_JIRA", "Use +MBIST_PROTECT_EN=0 or 1")
-    endcase
-
-    if (mbist_protect_en)
-        force_mcu_protect_en(1'b1);
-end
-
-
-if (check_jira_mbist) begin
-    mcu_masked_data_check(m_host_top_cfg.access_blocking_page_addr_1,
-                          8'h00, mbist_protect_en ? 8'h08 : 8'h00, 8'h08);
-
-    if ({BDAccIf.TEST_EN, BDAccIf.DEBUG_EN,
-         BDAccIf.CONTROLS__MCU_DEBUG_EN_STRAP,
-         BDAccIf.CONTROLS__DBGR,
-         BDAccIf.CONTROLS__ALLOW_TEST_ENTRY} !== 5'b0)
-        `uvm_fatal("MBIST_JIRA", "Unexpected pin, strap or register state before ALLOW_TEST_ENTRY write")
-
-    if ({BDAccIf.CONTROLS__EFF_MCU_DEBUG_EN_INT,
-         BDAccIf.CONTROLS__EFF_MCU_DEBUG_EN,
-         `UVM_SYSTEM.i_NT71801.i01_grp_tcon.i1_apr_top.i00_tst_mode.test_mode}
-        !== {3{!mbist_protect_en}})
-        `uvm_fatal("MBIST_JIRA", $sformatf(
-            "Before ALLOW_TEST_ENTRY write, expected both debug enables and test_mode=%0b",
-            !mbist_protect_en))
-end
-
-if (check_jira_mbist && mbist_protect_en) begin
-    if ({BDAccIf.CONTROLS__EFF_MCU_DEBUG_EN_INT,
-         BDAccIf.CONTROLS__EFF_MCU_DEBUG_EN,
-         `UVM_SYSTEM.i_NT71801.i01_grp_tcon.i1_apr_top.i00_tst_mode.test_mode}
-        !== 3'b001)
-        `uvm_fatal("MBIST_JIRA", "Expected test_mode=1 with both debug enables=0")
-
-    release_mcu_protect_en();
-end
-
+            ARB_I2C_DLM, ARB_I2C_ILM, ARB_I2C_DLM_ILM: begin
+                if (target inside {ARB_I2C_DLM, ARB_I2C_DLM_ILM}) begin
+                    if (!mcu_dmem.randomize())
+                        `uvm_fatal("ARB_I2C", "mcu_dmem randomize failed")
+                    i2c_random_data_rw_amba(slv_dev_addr, mcu_dmem.addr);
+                end
+                if (target inside {ARB_I2C_ILM, ARB_I2C_DLM_ILM}) begin
+                    if (!mcu_imem.randomize())
+                        `uvm_fatal("ARB_I2C", "mcu_imem randomize failed")
+                    i2c_random_data_rw_amba(slv_dev_addr, mcu_imem.addr);
+                end
+            end
+            ARB_I2C_N9: begin
+                for (int i = 0; i <= 64; i++) begin
+                    addr = m_host_top_cfg.andes_reg_addr_st + i;
+                    i2c_random_data_rw_amba(slv_dev_addr, addr);
+                end
+            end
+            default: `uvm_fatal("ARB_I2C", "Invalid I2C target")
+        endcase
+        `uvm_info("ARB_I2C", $sformatf(
+            "%s iteration %0d/%0d completed",
+            target.name(), iter + 1, loops), UVM_LOW)
+    end
+endtask
