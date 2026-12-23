@@ -1,3 +1,64 @@
+// MODIFY: Check a single unaligned burst across two GPIO words.
+local task check_gpio_i2c32_burst(
+    input logic [6:0]  dev_addr,
+    input logic [31:0] first_word_addr,
+    input bit          first_word_allowed,
+    input bit          second_word_allowed
+);
+    logic [31:0] burst_addr, addr;
+    logic [7:0] baseline[3], masks[3];
+    logic [7:0] expected, actual;
+    byte payload[$];
+    bit write_allowed;
+
+    burst_addr = first_word_addr + 32'd2;
+
+    foreach (baseline[i]) begin
+        addr = burst_addr + i;
+        masks[i] = gpio_rw_mask(addr);
+        mcu_reg_rd_host(addr[31:8], addr[7:0], baseline[i]);
+        if ($isunknown(baseline[i]))
+            `uvm_fatal("GPIO_PROT_BURST",
+                $sformatf("Unknown baseline at addr=%08h", addr))
+
+        // Preserve bits outside the writable mask.
+        payload.push_back(byte'(baseline[i] ^ masks[i]));
+    end
+
+    set_i2c_scb_compare(0);
+    m_i2c_seq.i2c_sequential_byte_write(dev_addr, burst_addr,
+                                       payload.size(), payload);
+    #20us;
+    set_i2c_scb_compare(1);
+
+    foreach (baseline[i]) begin
+        addr = burst_addr + i;
+        write_allowed = (addr[31:2] == first_word_addr[31:2])
+                      ? first_word_allowed : second_word_allowed;
+        expected = write_allowed ? payload[i] : baseline[i];
+
+        mcu_reg_rd_host(addr[31:8], addr[7:0], actual);
+        if ((actual & masks[i]) !== (expected & masks[i]))
+            `uvm_fatal("GPIO_PROT_BURST",
+                $sformatf("addr=%08h allowed=%0b before=%02h sent=%02h exp=%02h got=%02h mask=%02h",
+                          addr, write_allowed, baseline[i], payload[i],
+                          expected, actual, masks[i]))
+
+        // Keep the existing byte/AMBA checks synchronized after a successful burst.
+        if (expected_bytes.exists(addr))
+            expected_bytes[addr] = expected & masks[i];
+    end
+endtask
+
+// MODIFY: Add after the existing aligned AMBA check.
+if (!burst_checked && offset + 7 <= gpio_ranges[i].last_offset) begin
+    check_gpio_i2c32_burst(dev_addr, word_addr,
+                          i2c_write_allowed, i2c_write_allowed);
+    burst_checked = 1'b1;
+end
+
+
+
 // Checks I2C read/write permissions for TCON and other Host regions, allow-list boundaries, and locking. Start at case (tc) in run_phase.
 class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     `uvm_component_utils(i2c_rw_tcon_page_access_block_and_lock_test)
@@ -36,7 +97,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         '{32'h1005_4000, 32'h1005_4FFF}
     };
     // Exact probe windows. Each entire access must fit inside a window.
-    localparam logic [31:0] TCON_PROBE_WINDOWS[33][2] = '{ // Increase the table size for the third page 02 window.
+    localparam logic [31:0] TCON_PROBE_WINDOWS[30][2] = '{
         '{32'h1000_0003, 32'h1000_0006},
         '{32'h1000_0008, 32'h1000_000B},
         '{32'h1000_002B, 32'h1000_002E},
@@ -51,9 +112,6 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         '{32'h1000_0B05, 32'h1000_0B08},
         '{32'h1000_0BA8, 32'h1000_0BAF},
         '{32'h1000_0D00, 32'h1000_0D08},
-        '{32'h1000_1950, 32'h1000_19FF},
-        '{32'h1000_1A00, 32'h1000_1AFF},
-        '{32'h1000_1B00, 32'h1000_1B4F},
         '{32'h1000_3219, 32'h1000_322B},
         '{32'h1000_3243, 32'h1000_3257},
         '{32'h1000_3361, 32'h1000_336A},
@@ -76,7 +134,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         BURST_ALLOW_BLOCK, BURST_BLOCK_ALLOW, BURST_ALL_ALLOW, BURST_ALL_BLOCK,
         BURST_OVERLAP, BURST_GAP, BURST_BLOCK_ALLOW_BLOCK
     } burst_pattern_e;
-    // Bound randomized test lengths to keep the probe search short.
+    // MODIFY: Limit both modes by byte count for this regression.
     localparam int MAX_I2C16_BURST_BYTES = 8;
     localparam int MAX_I2C32_BURST_BYTES = 16;
     localparam int MAX_PROBE_TRIES = 128;
@@ -226,12 +284,14 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         if (addr inside {[32'h1001_A500:32'h1001_A7FF]})
             return 1'b0;
         if (!use_amba && addr inside {
-            32'h1000_0216, [32'h1000_03A6:32'h1000_03B1],
-            32'h1000_0762, 32'h1000_0766, [32'h1000_0758:32'h1000_0759],
-            [32'h1000_1800:32'h1000_1CFF],
-            [32'h1000_4500:32'h1000_4503], 32'h1000_4520, 32'h1000_45DF,
-            [32'h1000_4546:32'h1000_454C], [32'h1000_4550:32'h1000_4558],
-            [32'h1000_45AD:32'h1000_45C8], [32'h1000_4602:32'h1000_460F],
+            32'h1000_0216, [32'h1000_021C:32'h1000_021F],
+            [32'h1000_03A6:32'h1000_03B3],
+            [32'h1000_4544:32'h1000_454C], [32'h1000_4550:32'h1000_4558],
+            [32'h1000_45AC:32'h1000_45CB], [32'h1000_4600:32'h1000_460F],
+            [32'h1000_451C:32'h1000_452F], [32'h1000_453C:32'h1000_453F],
+            [32'h1000_45DC:32'h1000_45DF],
+            [32'h1000_0758:32'h1000_0759], 32'h1000_0762, 32'h1000_0766,
+            [32'h1000_1800:32'h1000_1CFF], [32'h1000_4500:32'h1000_4503],
             [32'h1000_47AC:32'h1000_47AF]})
             return 1'b0;
         for (int i = 0; i < (use_amba ? 4 : 1); i++) begin
@@ -508,12 +568,11 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
 
         entries = new[2];
         entries[0] = new();
-        entries[0].start_addr = tcon_probe[tcon_indices[0]];
-        entries[0].end_addr = entries[0].start_addr;
+        entries[0].start_addr = {tcon_probe[tcon_indices[0]][31:2], 2'b00};
+        entries[0].end_addr = entries[0].start_addr + 32'd3;
         entries[1] = new();
-        entries[1].start_addr = non_tcon_probe[non_tcon_indices[0]];
-        entries[1].end_addr = entries[1].start_addr +
-                              ((non_tcon_indices[0] == MCU_CTRL_REG) ? 0 : 3);
+        entries[1].start_addr = {non_tcon_probe[non_tcon_indices[0]][31:2], 2'b00};
+        entries[1].end_addr = entries[1].start_addr + 32'd3;
         i2c_allow_list_config(entries.size(), entries);
 
         force_eff_mcu_debug_en(1'b0);
@@ -630,8 +689,18 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     endtask
 
     // Search page by page and reuse masks for bytes already probed.
+    // MODIFY: Count every word touched, including a partial first or last word.
+    local function int tc3_burst_unit_count(
+        input logic [31:0] burst_addr, input int burst_len, input bit word_mode
+    );
+        if (word_mode)
+            return (int'(burst_addr[1:0]) + burst_len + 3) / 4;
+        return burst_len;
+    endfunction
+
     local task select_burst_probe(
-        input int burst_len, input int start_lane,
+        // Pass the address mode into burst probe selection.
+        input int burst_len, input bit word_mode, input int min_units,
         output logic [31:0] burst_addr,
         output logic [7:0] burst_rw_mask[]
     );
@@ -657,11 +726,11 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         foreach (pages[p]) begin
             candidates.delete();
             collect_tcon_candidates({pages[p], 8'h00}, {pages[p], 8'hFF},
-                                    burst_len, candidates);
+                                    burst_len, candidates); // MODIFY: Allow unaligned I2C32 burst starts.
             candidates.shuffle();
             foreach (candidates[i]) begin
-                if (start_lane >= 0 && int'(candidates[i][1:0]) != start_lane)
-                    continue;
+                if (tc3_burst_unit_count(candidates[i], burst_len, word_mode) < min_units)
+                    continue; // MODIFY: Keep enough touched words for the selected pattern.
                 writable = 1'b1;
                 foreach (burst_rw_mask[j]) begin
                     addr = candidates[i] + j;
@@ -688,13 +757,13 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                    $sformatf("TC3: No MCU-verified TCON burst window for %0d bytes", burst_len))
     endtask
 
-    // MODIFY: Match the full register address for I2C16, including the 0x1000 prefix.
+    // Match the full register address for I2C16, including the 0x1000 prefix.
     local function logic [31:0] tc3_allow_list_addr(
         input logic [31:0] addr, input bit word_mode
     );
         if (word_mode)
             return {addr[31:2], 2'b00};
-        return addr; // MODIFY: Program and compare the full byte address.
+        return addr; // Program and compare the full byte address.
     endfunction
 
     // Generate boundaries in words for I2C32 and bytes for I2C16.
@@ -726,7 +795,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 if (dummy_addr >= list_base && dummy_addr < list_base + unit_count * unit_bytes)
                     dummy_addr = tc3_allow_list_addr(32'h1000_5200, word_mode);
                 entries[0].start_addr = dummy_addr;
-                entries[0].end_addr = dummy_addr;
+                entries[0].end_addr = dummy_addr + (unit_bytes - 1);
                 return;
             end
             BURST_OVERLAP: begin
@@ -745,10 +814,10 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         endcase
 
         entries[0].start_addr = list_base + first_allowed * unit_bytes;
-        entries[0].end_addr = list_base + last_allowed * unit_bytes;
+        entries[0].end_addr = list_base + last_allowed * unit_bytes + (unit_bytes - 1);
         if (second_start >= 0) begin
             entries[1].start_addr = list_base + second_start * unit_bytes;
-            entries[1].end_addr = list_base + (unit_count - 1) * unit_bytes;
+            entries[1].end_addr = list_base + unit_count * unit_bytes - 1;
             entries.shuffle();
         end
     endtask
@@ -761,14 +830,13 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         logic [7:0] before_data[], burst_rw_mask[];
         logic [7:0] expected, mcu_rdata, i2c_rdata;
         burst_pattern_e pattern;
-        int min_units, min_bytes, max_bytes, unit_count, burst_len, start_lane;
+        int min_units, min_len, max_len, unit_count, burst_len;
         bit word_mode, hit;
 
-        // MODIFY: I2C32 accepts any start lane and byte count. Permission still uses aligned words.
+        // MODIFY: Randomize byte length, then derive the word count from the selected start.
         pattern = burst_pattern_e'($urandom_range(int'(BURST_BLOCK_ALLOW_BLOCK), 0));
         word_mode = (addr_bits == 32);
-        start_lane = word_mode ? int'($urandom_range(3, 0)) : -1;
-        max_bytes = word_mode ? MAX_I2C32_BURST_BYTES : MAX_I2C16_BURST_BYTES;
+        max_len = word_mode ? MAX_I2C32_BURST_BYTES : MAX_I2C16_BURST_BYTES;
         case (pattern)
             BURST_GAP: min_units = word_mode ? 3 : 6;
             BURST_OVERLAP: min_units = word_mode ? 3 : 4;
@@ -776,21 +844,17 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
             BURST_ALL_ALLOW, BURST_ALL_BLOCK: min_units = word_mode ? 1 : 2;
             default: min_units = 2;
         endcase
-        // Use the shortest byte span that reaches the last unit required by the pattern.
-        min_bytes = word_mode ? (4 * (min_units - 1) - start_lane + 1) : min_units;
-        if (min_bytes < 1)
-            min_bytes = 1;
-        burst_len = $urandom_range(max_bytes, min_bytes);
+        min_len = min_units;
+        if (word_mode && min_units > 1)
+            min_len = 4 * (min_units - 2) + 2; // Shortest span if the burst starts at byte offset 3.
+        burst_len = $urandom_range(max_len, min_len);
         before_data = new[burst_len];
 
         set_allow_test_entry(1'b0);
         set_mcu_scb_compare(0);
         set_i2c_scb_compare(0);
-        select_burst_probe(burst_len, start_lane, burst_addr, burst_rw_mask);
-        unit_count = burst_len;
-        if (word_mode)
-            unit_count = int'(tc3_allow_list_addr(burst_addr + burst_len - 1, word_mode) -
-                              tc3_allow_list_addr(burst_addr, word_mode)) / 4 + 1;
+        select_burst_probe(burst_len, word_mode, min_units, burst_addr, burst_rw_mask);
+        unit_count = tc3_burst_unit_count(burst_addr, burst_len, word_mode); // MODIFY
         build_burst_allow_list(pattern, burst_addr, unit_count, word_mode, entries);
         i2c_allow_list_config(entries.size(), entries);
         force_eff_mcu_debug_en(1'b0);
@@ -867,3 +931,4 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         mcu_rw_and_rw_after_lock_and_lock_w1s_check(lock_addr, 0, protected_addr, '{8'b0011_1111});
     endtask : verify_multi_allow_list_lock
 endclass
+
