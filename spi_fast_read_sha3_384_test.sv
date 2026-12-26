@@ -1,12 +1,84 @@
-localparam int I2C_ALLOW_LIST_SLOTS = 32; // MODIFY
-localparam logic [31:0] I2C_ALLOW_FILL_BASE = 32'h1000_6800; // MODIFY
+// Replace the existing task inside host_i2c_base_test.
+virtual task i2c_allow_list_config(
+    input int i_num_entries,
+    input address_list_entry i_entry_array[]
+);
+    // MODIFY: Keep full register addresses until each byte access.
+    logic [31:0] start_reg, end_reg, a, rd_start, rd_end;
+    logic [7:0] rd_byte, rd_num;
 
-// TC2: inside check_list_access()
-program_random_allow_list_slots(2, entries); // MODIFY
+    // MODIFY: Reject invalid entries before changing the DUT.
+    if (i_num_entries < 0 || i_num_entries > 32 ||
+        i_num_entries > i_entry_array.size())
+        `uvm_fatal(get_type_name(), $sformatf("Invalid count=%0d size=%0d",
+                                             i_num_entries, i_entry_array.size()))
+    for (int i = 0; i < i_num_entries; i++) begin
+        if (i_entry_array[i] == null)
+            `uvm_fatal(get_type_name(), $sformatf("Null entry[%0d]", i))
+        if ($isunknown({i_entry_array[i].start_addr, i_entry_array[i].end_addr}) ||
+            i_entry_array[i].start_addr[1:0] != 0 ||
+            i_entry_array[i].end_addr[1:0] != 0 ||
+            i_entry_array[i].start_addr > i_entry_array[i].end_addr)
+            `uvm_fatal(get_type_name(), $sformatf("Invalid entry[%0d] START=%08h END=%08h",
+                i, i_entry_array[i].start_addr, i_entry_array[i].end_addr))
+    end
 
-// TC3: inside check_burst_boundary()
-program_random_allow_list_slots(3, entries); // MODIFY
+    `uvm_info(get_type_name(), $sformatf("i2c_allow_list_config START NUM_ENTRIES=%0d",
+                                        i_num_entries), UVM_LOW)
+    force_allow_list_and_gpio_prot_enable(.i2c_en(1), .aux_en(0), .gpio_en(0));
+    mcu_reg_wr_bits(m_host_top_cfg.access_blocking_page_addr_1,
+                    8'h4C, i_num_entries[5:0], 8'b0011_1111);
+    #100ns;
 
+    for (int i = 0; i < i_num_entries; i++) begin
+        // MODIFY: END[12] carries into page 2 at offset 00.
+        start_reg = {m_host_top_cfg.access_blocking_page_addr_1, 8'h50} + 4*i;
+        end_reg   = {m_host_top_cfg.access_blocking_page_addr_1, 8'hD0} + 4*i;
+
+        // MODIFY: Preserve little-endian order and last-byte coverage.
+        for (int j = 0; j < 3; j++)
+            mcu_reg_wr(start_reg[31:8], start_reg[7:0]+j, i_entry_array[i].start_addr[8*j +: 8]);
+        mcu_reg_wr_cov(start_reg[31:8], start_reg[7:0]+3, i_entry_array[i].start_addr[31:24]);
+        for (int j = 0; j < 3; j++)
+            mcu_reg_wr(end_reg[31:8], end_reg[7:0]+j, i_entry_array[i].end_addr[8*j +: 8]);
+        mcu_reg_wr_cov(end_reg[31:8], end_reg[7:0]+3, i_entry_array[i].end_addr[31:24]);
+
+        // MODIFY: Print the actual register address for each field.
+        `uvm_info(get_type_name(),
+            $sformatf("Entry[%0d] START=%08h (reg=%08h) END=%08h (reg=%08h)",
+                i, i_entry_array[i].start_addr, start_reg, i_entry_array[i].end_addr, end_reg), UVM_LOW)
+        #100ns;
+    end
+
+    // MODIFY: Verify the active count and every slot after all writes.
+    mcu_reg_rd_host(m_host_top_cfg.access_blocking_page_addr_1, 8'h4C, rd_num);
+    if (rd_num[5:0] !== i_num_entries[5:0])
+        `uvm_fatal(get_type_name(), $sformatf("NUM_ENTRIES exp=%0d got=%0d",
+                                             i_num_entries, rd_num[5:0]))
+    for (int i = 0; i < i_num_entries; i++) begin
+        // MODIFY: Independently select the readback page at slot 12.
+        start_reg = {m_host_top_cfg.access_blocking_page_addr_1, 8'h50} + 4*i;
+        if (i < 12)
+            end_reg = {m_host_top_cfg.access_blocking_page_addr_1, 8'hD0} + 4*i;
+        else
+            end_reg = {m_host_top_cfg.access_blocking_page_addr_2, 8'h00} + 4*(i-12);
+
+        for (int j = 0; j < 4; j++) begin
+            a = start_reg + j;
+            mcu_reg_rd_host(a[31:8], a[7:0], rd_byte);
+            rd_start[8*j +: 8] = rd_byte;
+            a = end_reg + j;
+            mcu_reg_rd_host(a[31:8], a[7:0], rd_byte);
+            rd_end[8*j +: 8] = rd_byte;
+        end
+        if (rd_start !== i_entry_array[i].start_addr || rd_end !== i_entry_array[i].end_addr)
+            `uvm_fatal(get_type_name(),
+                $sformatf("Entry[%0d] START reg=%08h exp=%08h got=%08h END reg=%08h exp=%08h got=%08h",
+                    i, start_reg, i_entry_array[i].start_addr, rd_start,
+                    end_reg, i_entry_array[i].end_addr, rd_end))
+    end
+    `uvm_info(get_type_name(), $sformatf("Allow-list readback PASS count=%0d", i_num_entries), UVM_LOW)
+endtask : i2c_allow_list_config
 
 
 // Checks I2C read/write permissions for TCON and other Host regions, allow-list boundaries, and locking. Start at case (tc) in run_phase.
@@ -88,8 +160,8 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     localparam int MAX_I2C16_BURST_BYTES = 8;
     localparam int MAX_I2C32_BURST_BYTES = 16;
     localparam int MAX_PROBE_TRIES = 128;
-    localparam int I2C_ALLOW_LIST_SLOTS = 32; // MODIFY
-    localparam logic [31:0] I2C_ALLOW_FILL_BASE = 32'h1000_6800; // MODIFY: Outside all probe ranges.
+    localparam int I2C_ALLOW_LIST_SLOTS = 32;
+    localparam logic [31:0] I2C_ALLOW_FILL_BASE = 32'h1000_6800; // Outside all probe ranges.
     localparam int PAGE_45_RANGE = 6;
 
     bit tcon_protected_addr[bit [31:0]];
@@ -479,8 +551,9 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 return;
             end
 
-            if (!probe_amba || !allow_byte_fallback)
+            if (!probe_amba || !allow_byte_fallback) begin // MODIFY: Make the conditional break explicit.
                 break;
+            end
             // TC1 and TC4 can fall back to byte access to keep checking the region's permissions.
             `uvm_warning(get_type_name(),
                          $sformatf("No shared AMBA/byte probe in %08h-%08h after %0d tries, retrying byte mode",
@@ -494,7 +567,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
     endtask
 
     // Use the original approach of classifying each single access against all entries.
-    // MODIFY: Place the real entries at random indices in the active hardware prefix.
+    // Place the real entries at random indices in the active hardware prefix.
     local task program_random_allow_list_slots(
         input int tc,
         input address_list_entry active_entries[]
@@ -529,7 +602,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
             if (programmed_entries[i] == null) begin
                 programmed_entries[i] = new();
                 programmed_entries[i].start_addr = I2C_ALLOW_FILL_BASE + 4 * i;
-                programmed_entries[i].end_addr = programmed_entries[i].start_addr + 32'd3;
+                programmed_entries[i].end_addr = programmed_entries[i].start_addr; // MODIFY: One aligned word.
             end
         end
 
@@ -563,21 +636,21 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         entries = new[2];
         entries[0] = new();
         entries[0].start_addr = {tcon_probe[tcon_indices[0]][31:2], 2'b00};
-        entries[0].end_addr = entries[0].start_addr + 32'd3;
+        entries[0].end_addr = entries[0].start_addr; // MODIFY: One aligned word.
         entries[1] = new();
         entries[1].start_addr = {non_tcon_probe[non_tcon_indices[0]][31:2], 2'b00};
-        entries[1].end_addr = entries[1].start_addr + 32'd3;
-        program_random_allow_list_slots(2, entries); // MODIFY
+        entries[1].end_addr = entries[1].start_addr; // MODIFY: One aligned word.
+        program_random_allow_list_slots(2, entries);
 
         force_eff_mcu_debug_en(1'b0);
         for (int i = 0; i < 2; i++) begin
             addr = tcon_probe[tcon_indices[i]];
-            hit = is_in_allow_list(addr, entries.size(), entries);
+            hit = is_in_allow_list({addr[31:2], 2'b00}, entries.size(), entries); // MODIFY
             check_single_probe(dev32, addr, 1'b0, hit,
                                hit ? "TC2 I2C32 TCON HIT DEBUG=0" : "TC2 I2C32 TCON MISS DEBUG=0");
             addr = non_tcon_probe[non_tcon_indices[i]];
             use_amba = (non_tcon_indices[i] != MCU_CTRL_REG);
-            hit = is_in_allow_list(addr, entries.size(), entries);
+            hit = is_in_allow_list({addr[31:2], 2'b00}, entries.size(), entries); // MODIFY
             check_single_probe(dev32, addr, use_amba, hit,
                                hit ? "TC2 I2C32 non-TCON HIT DEBUG=0" : "TC2 I2C32 non-TCON MISS DEBUG=0");
         end
@@ -591,7 +664,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         force_eff_mcu_debug_en(1'b0);
         for (int i = 0; i < 2; i++) begin
             addr = tcon_probe[tcon_indices[i]];
-            hit = is_in_allow_list(addr, entries.size(), entries);
+            hit = is_in_allow_list({addr[31:2], 2'b00}, entries.size(), entries); // MODIFY
             check_single_probe(dev16, addr, 1'b0, hit,
                                hit ? "TC2 I2C16 TCON HIT DEBUG=0" : "TC2 I2C16 TCON MISS DEBUG=0");
         end
@@ -760,7 +833,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         return addr; // Program and compare the full byte address.
     endfunction
 
-    // Generate boundaries in words for I2C32 and bytes for I2C16.
+    // MODIFY: Both modes use aligned first and last word bases.
     local task build_burst_allow_list(
         input burst_pattern_e pattern, input logic [31:0] burst_addr,
         input int unit_count, input bit word_mode, output address_list_entry entries[]
@@ -789,7 +862,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 if (dummy_addr >= list_base && dummy_addr < list_base + unit_count * unit_bytes)
                     dummy_addr = tc3_allow_list_addr(32'h1000_5200, word_mode);
                 entries[0].start_addr = dummy_addr;
-                entries[0].end_addr = dummy_addr + (unit_bytes - 1);
+                entries[0].end_addr = dummy_addr; // MODIFY
                 return;
             end
             BURST_OVERLAP: begin
@@ -808,10 +881,10 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         endcase
 
         entries[0].start_addr = list_base + first_allowed * unit_bytes;
-        entries[0].end_addr = list_base + last_allowed * unit_bytes + (unit_bytes - 1);
+        entries[0].end_addr = list_base + last_allowed * unit_bytes; // MODIFY
         if (second_start >= 0) begin
             entries[1].start_addr = list_base + second_start * unit_bytes;
-            entries[1].end_addr = list_base + unit_count * unit_bytes - 1;
+            entries[1].end_addr = list_base + (unit_count - 1) * unit_bytes; // MODIFY
             entries.shuffle();
         end
     endtask
@@ -829,8 +902,8 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
 
         // Randomize byte length, then derive the word count from the selected start.
         pattern = burst_pattern_e'($urandom_range(int'(BURST_BLOCK_ALLOW_BLOCK), 0));
-        word_mode = (addr_bits == 32);
-        max_len = word_mode ? MAX_I2C32_BURST_BYTES : MAX_I2C16_BURST_BYTES;
+        word_mode = 1'b1; // MODIFY: Protection granularity only. Keep the wire address unchanged.
+        max_len = (addr_bits == 32) ? MAX_I2C32_BURST_BYTES : MAX_I2C16_BURST_BYTES; // MODIFY
         case (pattern)
             BURST_GAP: min_units = word_mode ? 3 : 6;
             BURST_OVERLAP: min_units = word_mode ? 3 : 4;
@@ -850,7 +923,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         select_burst_probe(burst_len, word_mode, min_units, burst_addr, burst_rw_mask);
         unit_count = tc3_burst_unit_count(burst_addr, burst_len, word_mode);
         build_burst_allow_list(pattern, burst_addr, unit_count, word_mode, entries);
-        program_random_allow_list_slots(3, entries); // MODIFY
+        program_random_allow_list_slots(3, entries);
         force_eff_mcu_debug_en(1'b0);
 
         `uvm_info(get_type_name(),
@@ -873,7 +946,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                                            payload[0:burst_len-1]);
         #20us;
 
-        // Compare each data byte, using one allow-list result per word in I2C32 mode.
+        // Compare each data byte, using one allow-list result per aligned word in both modes. // MODIFY
         foreach (before_data[i]) begin
             addr = burst_addr + i;
             match_addr = tc3_allow_list_addr(addr, word_mode);
@@ -906,7 +979,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         foreach (entries[i]) begin
             entries[i] = new();
             entries[i].start_addr = 32'h1000_0D10 + 8*i;
-            entries[i].end_addr = entries[i].start_addr + 3;
+            entries[i].end_addr = entries[i].start_addr; // MODIFY: One aligned word.
         end
         i2c_allow_list_config(entries.size(), entries);
         verify_multi_allow_list_lock();
@@ -919,598 +992,9 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_1, 8'h4C});
         for (int b = 0; b <= 8'hFF - 8'h50; b++)
             protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_1, 8'h50} + b);
-        for (int b = 0; b < 8'h4F; b++)
+        for (int b = 0; b <= 8'h4F; b++) // MODIFY: Include END[31][31:24].
             protected_addr.push_back({m_host_top_cfg.access_blocking_page_addr_2, 8'h00} + b);
 
         mcu_rw_and_rw_after_lock_and_lock_w1s_check(lock_addr, 0, protected_addr, '{8'b0011_1111});
     endtask : verify_multi_allow_list_lock
 endclass
-
-`define TRNG_RING_HIE `APR_TOP.u_crypto_top.i_trng_top.i_ring_osc_sca_new
-
-class mcu_trng_test extends host_base_test;
-    `uvm_component_utils(mcu_trng_test)
-
-    localparam bit [5:0] TRNG_FIGA_CTRL=6'h04, TRNG_CTRL=6'h05, TRNG_FIGA_OUT_SEL=6'h06, TRNG_SW_FIGA_ENABLE_MODE=6'h07, TRNG_SW_FIGA_LOCAL_ENABLE=6'h08;
-    localparam bit [5:0] TRNG_REQ_SW=6'h09, TRNG_CLEAR_FAIL_STATE=6'h0A, TRNG_CLEAR_START_FINISH=6'h0B, TRNG_CLEAR_COND_FINISH=6'h0C, TRNG_BYPASS_START_TEST=6'h0D;
-    localparam bit [5:0] TRNG_START_THRESHOLD=6'h0E, TRNG_REP_THRESHOLD=6'h0F, TRNG_ADAPT_THRESHOLD=6'h10, TRNG_SW_RESET=6'h11, TRNG_DEBUG_MODE=6'h12, TRNG_HEALTH_DEBUG_MODE=6'h13, TRNG_COND_DEBUG_MODE=6'h14, TRNG_STATUS=6'h15;
-    localparam bit [5:0] TRNG_RANDOM_31_0=6'h18, TRNG_SW_DATA_BASE=6'h20;
-    localparam int START_REP_ONE_FAIL_BIT=7, START_REP_ZERO_FAIL_BIT=6, START_ADAPT_FAIL_BIT=5, REP_ONE_FAIL_BIT=4, REP_ZERO_FAIL_BIT=3, ADAPT_FAIL_BIT=2, START_FINISH_BIT=1, COND_FINISH_BIT=0;
-    localparam int START_THRESHOLD_VALUE=300, REP_THRESHOLD_VALUE=35, ADAPT_THRESHOLD_VALUE=748, TRNG_TIMEOUT_CYCLE=20000;
-    localparam bit [2:0] TRNG_IDLE=3'b000, TRNG_START_TEST=3'b001, TRNG_HEALTH_TEST=3'b010;
-    bit [511:0] normal_data, rep_one_data, rep_zero_data, adaptive_data, conditioning_data;
-    bit [127:0] conditioning_result;
-    int tc_sel=0;
-
-    function new(string name="mcu_trng_test", uvm_component parent=null);
-        super.new(name,parent);
-    endfunction
-
-    virtual function void build_phase(uvm_phase phase);
-        super.build_phase(phase);
-    endfunction
-
-    virtual task trng_write(input bit [5:0] word_addr, input bit [31:0] data);
-        mcu_word_wr(m_host_top_cfg.trng_page_addr_1, {word_addr,2'b00}, data);
-    endtask
-
-    virtual task trng_read(input bit [5:0] word_addr, output bit [31:0] data);
-        mcu_word_rd(m_host_top_cfg.trng_page_addr_1, {word_addr,2'b00}, data);
-    endtask
-
-    task wait_clk(input int n);
-        repeat(n) @(posedge `APR_TOP.u_crypto_top.i_trng_top.clk);
-    endtask
-
-    virtual task read_status(output bit [31:0] data);
-        trng_read(TRNG_STATUS,data);
-    endtask
-
-    virtual task print_status(input string tag="TRNG_STATUS");
-        bit [31:0] s;
-        read_status(s);
-        `uvm_info(tag,$sformatf("status=%08h cs=%0d fail=%02h adapt_value=%0d",s,s[26:24],s[7:2],s[18:8]),UVM_LOW)
-    endtask
-
-    task check_status(input bit [31:0] mask, input bit [31:0] expected, input string tag);
-        bit [31:0] s;
-        read_status(s);
-        if ((s & mask) !== expected) `uvm_error("TRNG_CHECK",$sformatf("%s status=%08h mask=%08h expected=%08h",tag,s,mask,expected))
-    endtask
-
-    task poll_status(input bit [31:0] mask, input bit [31:0] expected, input string tag);
-        bit [31:0] s;
-        repeat(TRNG_TIMEOUT_CYCLE) begin
-            read_status(s);
-            if ((s & mask) === expected) return;
-            wait_clk(1);
-        end
-        `uvm_fatal("TRNG_TIMEOUT",$sformatf("%s status=%08h mask=%08h expected=%08h",tag,s,mask,expected))
-    endtask
-
-    // NEW: Balanced random data and exact-count patterns
-    function automatic bit [511:0] balanced_data(input int ones=256);
-        bit [511:0] p;
-        int extra, acc, rot;
-        extra=(ones>=256)?ones-256:256-ones;
-        acc=0;
-        for (int i=0;i<256;i++) begin
-            p[2*i +: 2]=($urandom_range(1,0))?2'b01:2'b10;
-            acc+=extra;
-            if (acc>=256) begin
-                p[2*i +: 2]=(ones>=256)?2'b11:2'b00;
-                acc-=256;
-            end
-        end
-        rot=$urandom_range(63,0)*8;
-        if (rot!=0) p=(p>>rot)|(p<<(512-rot));
-        return p;
-    endfunction
-
-    function automatic bit [511:0] repetition_data(input int n, input bit value, input int offset=16);
-        bit [511:0] p;
-        p=balanced_data();
-        for (int i=0;i<n;i++) p[(offset+i)%512]=value;
-        p[(offset+511)%512]=!value;
-        p[(offset+n)%512]=!value;
-        return p;
-    endfunction
-
-    virtual task build_test_pattern();
-        normal_data={64{8'hAA}};
-        rep_one_data='1;
-        rep_zero_data='0;
-        adaptive_data={64{8'hEE}};
-        for (int i=0;i<16;i++) conditioning_data[i*32 +: 32]=$urandom;
-    endtask
-
-    virtual task write_sw_trng_data(input bit [511:0] data);
-        for (int i=0;i<16;i++) trng_write(TRNG_SW_DATA_BASE+i,data[i*32 +: 32]);
-    endtask
-
-    virtual task load_health_debug_data(input bit [511:0] data);
-        trng_write(TRNG_HEALTH_DEBUG_MODE,0); wait_clk(2);
-        write_sw_trng_data(data); wait_clk(2);
-        trng_write(TRNG_HEALTH_DEBUG_MODE,1); wait_clk(2);
-    endtask
-
-    virtual task set_figa_enable(input bit enable);
-        trng_write(TRNG_FIGA_CTRL,enable?32'h80:32'h0);
-    endtask
-
-    virtual task trng_sw_reset();
-        trng_write(TRNG_SW_RESET,1); wait_clk(4);
-    endtask
-
-    virtual task clear_fail_state();
-        trng_write(TRNG_CLEAR_FAIL_STATE,1);
-    endtask
-
-    virtual task clear_start_finish();
-        trng_write(TRNG_CLEAR_START_FINISH,1);
-    endtask
-
-    virtual task clear_conditioning_finish();
-        trng_write(TRNG_CLEAR_COND_FINISH,1);
-    endtask
-
-    virtual task clear_all_status();
-        clear_fail_state(); clear_start_finish(); clear_conditioning_finish(); wait_clk(3);
-    endtask
-
-    virtual task restore_threshold();
-        trng_write(TRNG_START_THRESHOLD,START_THRESHOLD_VALUE);
-        trng_write(TRNG_REP_THRESHOLD,REP_THRESHOLD_VALUE);
-        trng_write(TRNG_ADAPT_THRESHOLD,ADAPT_THRESHOLD_VALUE);
-    endtask
-
-    virtual task prepare_case(input bit bypass_start_test);
-        set_figa_enable(0); trng_sw_reset();
-        trng_write(TRNG_DEBUG_MODE,0); trng_write(TRNG_HEALTH_DEBUG_MODE,0); trng_write(TRNG_COND_DEBUG_MODE,0);
-        trng_write(TRNG_CTRL,0); trng_write(TRNG_FIGA_OUT_SEL,0); trng_write(TRNG_SW_FIGA_ENABLE_MODE,0); trng_write(TRNG_SW_FIGA_LOCAL_ENABLE,0);
-        restore_threshold(); trng_write(TRNG_BYPASS_START_TEST,bypass_start_test); clear_all_status();
-    endtask
-
-    virtual task wait_normal_start_finish();
-        poll_status(32'h2,32'h2,"Startup finish");
-        check_status(32'h070000FC,32'h02000000,"Normal startup");
-    endtask
-
-    virtual task check_health_error_clear();
-        check_status(32'hFC,0,"Health flags");
-    endtask
-
-    virtual task wait_error_flag(input int fail_bit, input string tag);
-        poll_status(32'h1<<fail_bit,32'h1<<fail_bit,tag);
-    endtask
-
-    virtual task wait_conditioning_finish();
-        poll_status(32'h1,32'h1,"Conditioning finish");
-    endtask
-
-    virtual task read_conditioning_result(output bit [127:0] data);
-        bit [31:0] word_data;
-        for (int i=0;i<4;i++) begin
-            trng_read(TRNG_RANDOM_31_0+i,word_data); data[i*32 +: 32]=word_data;
-        end
-        `uvm_info("TRNG_COND",$sformatf("Result=%032h",data),UVM_LOW)
-    endtask
-
-    task start_case(input bit bypass, input bit [511:0] data);
-        prepare_case(bypass); load_health_debug_data(data); set_figa_enable(1);
-    endtask
-
-    task run_error(input bit bypass, input bit [511:0] data, input int fail_bit);
-        start_case(bypass,data); wait_error_flag(fail_bit,"Expected health error");
-    endtask
-
-    task stop_and_clear_error(input bit bypass);
-        set_figa_enable(0);
-        if (!bypass) poll_status(32'h07000000,0,"Startup error return to IDLE");
-        else begin
-            load_health_debug_data(normal_data); wait_clk(256);
-        end
-        clear_fail_state(); wait_clk(3); check_health_error_clear();
-    endtask
-
-    task request_conditioning();
-        clear_conditioning_finish(); wait_clk(3); trng_write(TRNG_REQ_SW,1);
-    endtask
-
-    task setup_conditioning();
-        start_case(0,normal_data); wait_normal_start_finish();
-        trng_write(TRNG_DEBUG_MODE,0); write_sw_trng_data(conditioning_data); trng_write(TRNG_COND_DEBUG_MODE,1);
-    endtask
-
-    // TC1-TC9: Original functionality
-    virtual task test_health_normal();
-        start_case(0,normal_data); wait_normal_start_finish(); check_health_error_clear();
-    endtask
-    virtual task test_start_rep_one_error();
-        run_error(0,rep_one_data,START_REP_ONE_FAIL_BIT); stop_and_clear_error(0);
-    endtask
-    virtual task test_start_rep_zero_error();
-        run_error(0,rep_zero_data,START_REP_ZERO_FAIL_BIT); stop_and_clear_error(0);
-    endtask
-    virtual task test_start_adaptive_error();
-        run_error(0,adaptive_data,START_ADAPT_FAIL_BIT); stop_and_clear_error(0);
-    endtask
-    virtual task test_rep_one_error();
-        run_error(1,rep_one_data,REP_ONE_FAIL_BIT); stop_and_clear_error(1);
-    endtask
-    virtual task test_rep_zero_error();
-        run_error(1,rep_zero_data,REP_ZERO_FAIL_BIT); stop_and_clear_error(1);
-    endtask
-    virtual task test_adaptive_error();
-        run_error(1,adaptive_data,ADAPT_FAIL_BIT); stop_and_clear_error(1);
-    endtask
-    virtual task test_conditioning();
-        setup_conditioning(); request_conditioning(); wait_conditioning_finish(); read_conditioning_result(conditioning_result);
-        clear_conditioning_finish(); wait_clk(3); check_status(1,0,"Clear conditioning finish"); trng_write(TRNG_COND_DEBUG_MODE,0);
-    endtask
-    virtual task test_recovery();
-        run_error(1,rep_one_data,REP_ONE_FAIL_BIT); test_health_normal();
-    endtask
-
-    // NEW TC10-TC14
-    task test_clear_fail();
-        run_error(0,adaptive_data,START_ADAPT_FAIL_BIT); stop_and_clear_error(0); check_status(32'h0007FFFC,0,"Clear fail value and flags");
-    endtask
-    task test_clear_start();
-        test_health_normal(); clear_start_finish(); wait_clk(3); check_status(2,0,"Clear startup finish");
-    endtask
-    task test_clear_cond();
-        setup_conditioning(); request_conditioning(); wait_conditioning_finish(); clear_conditioning_finish(); wait_clk(3); check_status(1,0,"Clear conditioning finish");
-    endtask
-    task test_sw_reset();
-        run_error(1,rep_one_data,REP_ONE_FAIL_BIT); set_figa_enable(0); trng_sw_reset(); check_status(32'h0707FFFF,0,"Software reset only");
-    endtask
-    task test_start_threshold();
-        bit [31:0] actual, threshold;
-        repeat(3) begin
-            threshold=$urandom_range(512,128); prepare_case(0); trng_write(TRNG_START_THRESHOLD,threshold);
-            trng_read(TRNG_START_THRESHOLD,actual);
-            if (actual[10:0]!==threshold[10:0]) `uvm_error("TRNG_THRESHOLD",$sformatf("Expected=%0d actual=%0d",threshold,actual))
-            load_health_debug_data(normal_data); set_figa_enable(1); wait_normal_start_finish();
-        end
-    endtask
-
-    // NEW TC15-TC20
-    task test_rep_boundary(input bit value, input bit cross_byte=0);
-        bit [511:0] p;
-        int offset, fail_bit;
-        for (int n=34;n<=36;n++) begin
-            offset=cross_byte?19:16; fail_bit=value?REP_ONE_FAIL_BIT:REP_ZERO_FAIL_BIT;
-            p=repetition_data(n,value,offset); start_case(1,p);
-            if (n>=REP_THRESHOLD_VALUE) wait_error_flag(fail_bit,$sformatf("Repetition boundary n=%0d",n));
-            else begin wait_clk(512); check_health_error_clear(); end
-        end
-    endtask
-    task test_adapt_boundary(input bit upper);
-        int count;
-        for (int i=-2;i<=2;i+=2) begin
-            count=(upper?ADAPT_THRESHOLD_VALUE:1024-ADAPT_THRESHOLD_VALUE)+i;
-            start_case(1,balanced_data(count/2));
-            if (count>=ADAPT_THRESHOLD_VALUE || count<=1024-ADAPT_THRESHOLD_VALUE) wait_error_flag(ADAPT_FAIL_BIT,$sformatf("Adaptation count=%0d",count));
-            else begin wait_clk(512); check_health_error_clear(); end
-        end
-    endtask
-    task test_adapt_value();
-        bit [31:0] s;
-        int count;
-        for (int i=0;i<2;i++) begin
-            count=i?256:768; run_error(1,balanced_data(count/2),ADAPT_FAIL_BIT); read_status(s);
-            if (s[18:8]!==11'(count)) `uvm_error("TRNG_ADAPT",$sformatf("Expected=%0d actual=%0d",count,s[18:8]))
-        end
-    endtask
-
-    // NEW TC21-TC24
-    task test_fsm();
-        bit seen_start;
-        prepare_case(0); check_status(32'h07000000,0,"IDLE"); load_health_debug_data(normal_data);
-        seen_start=0;
-        fork begin
-            fork
-                begin set_figa_enable(1); wait_normal_start_finish(); end
-                begin
-                    forever begin
-                        @(posedge `APR_TOP.u_crypto_top.i_trng_top.clk);
-                        if (`APR_TOP.u_crypto_top.i_trng_top.trng_cs === TRNG_START_TEST) seen_start=1;
-                    end
-                end
-            join_any
-            disable fork;
-        end join
-        if (!seen_start) `uvm_error("TRNG_FSM","START_TEST not observed")
-        run_error(0,rep_one_data,START_REP_ONE_FAIL_BIT); set_figa_enable(0); poll_status(32'h07000000,0,"Startup fail IDLE");
-        start_case(1,normal_data); poll_status(32'h07000000,32'h02000000,"Bypass HEALTH_TEST");
-        run_error(1,rep_one_data,REP_ONE_FAIL_BIT); check_status(32'h07000000,32'h02000000,"Runtime fail HEALTH_TEST");
-    endtask
-    task test_figa_enable();
-        prepare_case(1); load_health_debug_data(normal_data); wait_clk(512); check_status(32'h07000000,0,"FIGA disabled");
-        set_figa_enable(1); poll_status(32'h07000000,32'h02000000,"FIGA enabled");
-    endtask
-    task test_health_capture();
-        prepare_case(0); load_health_debug_data(normal_data); write_sw_trng_data(rep_one_data); set_figa_enable(1); wait_normal_start_finish();
-    endtask
-    task test_health_reload();
-        prepare_case(1); load_health_debug_data(normal_data); load_health_debug_data(rep_one_data); set_figa_enable(1); wait_error_flag(REP_ONE_FAIL_BIT,"Reloaded health data");
-    endtask
-
-    // NEW TC25-TC28
-    task check_conditioning_blocked(input string tag);
-        bit seen_valid;
-        seen_valid=0;
-        fork begin
-        fork
-            begin request_conditioning(); wait_clk(2048); end
-            begin
-                forever begin
-                    @(posedge `APR_TOP.u_crypto_top.i_trng_top.clk);
-                    if (`APR_TOP.u_crypto_top.i_trng_top.i_ring_osc_sca_new.conditioning_valid === 1'b1) seen_valid=1;
-                end
-            end
-        join_any
-        disable fork;
-        end join
-        if (seen_valid) `uvm_error("TRNG_BLOCK",$sformatf("%s: unexpected conditioning_valid",tag))
-        check_status(1,0,tag);
-    endtask
-    task test_block_health();
-        run_error(1,rep_one_data,REP_ONE_FAIL_BIT); trng_write(TRNG_COND_DEBUG_MODE,1); check_conditioning_blocked("Health failure blocks conditioning");
-    endtask
-    task test_block_debug();
-        setup_conditioning(); trng_write(TRNG_DEBUG_MODE,1); check_conditioning_blocked("Debug blocks conditioning");
-        trng_write(TRNG_DEBUG_MODE,0); request_conditioning(); wait_conditioning_finish();
-    endtask
-    task test_block_fsm();
-        prepare_case(0); load_health_debug_data(normal_data); check_status(32'h07000000,0,"IDLE before request");
-        check_conditioning_blocked("IDLE blocks conditioning");
-    endtask
-    task test_runtime_normal();
-        repeat(3) begin
-            start_case(1,balanced_data()); wait_clk(512); check_status(32'h070000FC,32'h02000000,"Random normal runtime");
-        end
-    endtask
-
-    // NEW: TC29-TC39
-    localparam string TRNG_OTP_PATH="system.i_NT71801.i01_grp_tcon.i1_apr_top.i00_tst_mode.i_efuse_ctrl";
-    bit otp_sampling_forced=0, otp_clkdiv_forced=0;
-
-    task set_sampling_otp(input bit [15:0] rate, input bit [7:0] div=0);
-        set_figa_enable(0); wait_clk(8);
-        if (!uvm_hdl_force({TRNG_OTP_PATH,".TRNG_CLKDIV"},div)) `uvm_fatal("TRNG_OTP","CLKDIV force failed")
-        otp_clkdiv_forced=1;
-        if (!uvm_hdl_force({TRNG_OTP_PATH,".TRNG_SAMPLING_RATE"},rate)) `uvm_fatal("TRNG_OTP","SAMPLING_RATE force failed")
-        otp_sampling_forced=1;
-        wait_clk(16);
-        if (`TRNG_RING_HIE.sampling_rate !== rate) `uvm_fatal("TRNG_OTP",$sformatf("rate exp=%04h got=%04h",rate,`TRNG_RING_HIE.sampling_rate))
-        `uvm_info("TRNG_OTP",$sformatf("CLKDIV=%02h SAMPLING_RATE=%04h interval=%0d",div,rate,int'(rate)+1),UVM_LOW)
-    endtask
-
-    task release_sampling_otp();
-        set_figa_enable(0); wait_clk(8);
-        if (otp_sampling_forced) begin
-            if (!uvm_hdl_release({TRNG_OTP_PATH,".TRNG_SAMPLING_RATE"})) `uvm_fatal("TRNG_OTP","SAMPLING_RATE release failed")
-            otp_sampling_forced=0;
-        end
-        if (otp_clkdiv_forced) begin
-            if (!uvm_hdl_release({TRNG_OTP_PATH,".TRNG_CLKDIV"})) `uvm_fatal("TRNG_OTP","CLKDIV release failed")
-            otp_clkdiv_forced=0;
-        end
-        wait_clk(16);
-    endtask
-
-    task check_sampling_interval(input bit [15:0] rate, input int intervals=2);
-        int expected, last_cycle, checked;
-        expected=int'(rate)+1; last_cycle=-1; checked=0;
-        for (int cycle=0;cycle<65536+(intervals+1)*expected;cycle++) begin
-            @(posedge `TRNG_RING_HIE.clk);
-            if (`TRNG_RING_HIE.rst_n !== 1'b1 || $isunknown(`TRNG_RING_HIE.trg_sample)) `uvm_fatal("TRNG_SAMPLE","Reset active or unknown sample event")
-            if (`TRNG_RING_HIE.trg_sample === 1'b1) begin
-                if (last_cycle>=0) begin
-                    if (cycle-last_cycle!=expected) `uvm_error("TRNG_SAMPLE",$sformatf("interval exp=%0d got=%0d",expected,cycle-last_cycle))
-                    checked++;
-                    if (checked==intervals) begin
-                        `uvm_info("TRNG_SAMPLE",$sformatf("rate=%04h checked=%0d intervals expected=%0d",rate,checked,expected),UVM_LOW)
-                        return;
-                    end
-                end
-                last_cycle=cycle;
-            end
-        end
-        `uvm_fatal("TRNG_SAMPLE","Sampling event timeout")
-    endtask
-
-    task prepare_sampling(input bit [15:0] rate, input bit enable, input bit [7:0] div=0);
-        set_sampling_otp(rate,div); prepare_case(1); load_health_debug_data(normal_data); set_figa_enable(enable); wait_clk(16);
-        if (`TRNG_RING_HIE.figa_enable !== enable) `uvm_fatal("TRNG_SAMPLE","FIGA enable mismatch")
-        check_sampling_interval(rate,1);
-    endtask
-
-    task check_sampling_data(input bit enable, input bit [15:0] rate, input int samples=4);
-        logic [1023:0] before_data, expected;
-        logic [7:0] raw;
-        logic sample_event, actual_enable;
-        int captures, holds, events;
-        captures=0; holds=0; events=0;
-        repeat((int'(rate)+1)*(samples+1)) begin
-            @(posedge `TRNG_RING_HIE.clk);
-            before_data=`TRNG_RING_HIE.trng_data0; raw=`TRNG_RING_HIE.random;
-            sample_event=`TRNG_RING_HIE.trg_sample; actual_enable=`TRNG_RING_HIE.figa_enable;
-            if (`TRNG_RING_HIE.rst_n !== 1'b1 || actual_enable !== enable || $isunknown(sample_event)) `uvm_fatal("TRNG_DATA","Invalid sampling control")
-            expected=before_data;
-            if (sample_event) events++;
-            if (actual_enable && sample_event) begin
-                if ($isunknown(raw)) `uvm_error("TRNG_DATA","Unknown raw sample")
-                expected={before_data[1015:0],raw}; captures++;
-            end else holds++;
-            @(negedge `TRNG_RING_HIE.clk);
-            if (`TRNG_RING_HIE.trng_data0 !== expected) `uvm_error("TRNG_DATA",$sformatf("enable=%b sample=%b exp=%h got=%h",actual_enable,sample_event,expected,`TRNG_RING_HIE.trng_data0))
-        end
-        if (events<samples || (enable && captures<samples) || (!enable && holds==0) || (rate!=0 && holds==0)) `uvm_error("TRNG_DATA","Insufficient capture/hold coverage")
-        `uvm_info("TRNG_DATA",$sformatf("events=%0d captures=%0d holds=%0d",events,captures,holds),UVM_LOW)
-    endtask
-
-    task test_sampling_default();
-        prepare_sampling(0,1); check_sampling_data(1,0);
-    endtask
-    task test_sampling_random();
-        bit [15:0] rate;
-        repeat(3) begin rate=$urandom_range(255,1); prepare_sampling(rate,1); check_sampling_interval(rate); end
-    endtask
-    task test_sampling_boundary();
-        bit [15:0] rates[7]='{16'h0000,16'h0001,16'h0002,16'h7FFF,16'h8000,16'hFFFE,16'hFFFF};
-        foreach(rates[i]) begin set_sampling_otp(rates[i]); check_sampling_interval(rates[i],1); end
-    endtask
-    task test_sampling_capture();
-        bit [15:0] rate;
-        rate=$urandom_range(15,1); prepare_sampling(rate,1); check_sampling_data(1,rate,8);
-    endtask
-    task test_sampling_hold();
-        bit [15:0] rate;
-        rate=$urandom_range(31,3); prepare_sampling(rate,1); check_sampling_data(1,rate,4);
-    endtask
-    task test_sampling_figa();
-        bit [15:0] rate;
-        rate=$urandom_range(15,1); prepare_sampling(rate,0); check_sampling_data(0,rate);
-        set_figa_enable(1); wait_clk(16); check_sampling_data(1,rate);
-        set_figa_enable(0); wait_clk(16); check_sampling_data(0,rate);
-    endtask
-    task test_sampling_reset();
-        set_sampling_otp(7); prepare_case(1);
-        repeat(16) begin @(negedge `TRNG_RING_HIE.clk); if (`TRNG_RING_HIE.sample_cnt inside {[16'd1:16'd7]}) break; end
-        if ($isunknown(`TRNG_RING_HIE.sample_cnt) || `TRNG_RING_HIE.sample_cnt==0) `uvm_fatal("TRNG_RESET","Counter did not start")
-        force `TRNG_RING_HIE.rst_n=1'b0;
-        repeat(4) @(negedge `TRNG_RING_HIE.clk);
-        if (`TRNG_RING_HIE.sample_cnt !== 16'h0) `uvm_error("TRNG_RESET","Counter not zero")
-        release `TRNG_RING_HIE.rst_n;
-        repeat(16) begin @(negedge `TRNG_RING_HIE.clk); if (`TRNG_RING_HIE.rst_n===1'b1) break; end
-        if (`TRNG_RING_HIE.rst_n!==1'b1) `uvm_fatal("TRNG_RESET","Reset did not release")
-        check_sampling_interval(7);
-    endtask
-    task test_sampling_mapping();
-        set_sampling_otp(16'h0000); set_sampling_otp(16'hFFFF);
-        for(int i=0;i<16;i++) set_sampling_otp(16'h0001<<i);
-        repeat(3) set_sampling_otp(16'($urandom));
-    endtask
-
-    task test_conditioning_path(input bit debug_mode);
-        bit seen_valid, seen_req;
-        logic [1023:0] snapshot;
-        logic [511:0] expected;
-        bit [15:0] rate;
-        rate=$urandom_range(7,1); set_sampling_otp(rate); start_case(0,normal_data); wait_normal_start_finish();
-        repeat(128*(int'(rate)+1)) @(posedge `TRNG_RING_HIE.clk);
-        for(int i=0;i<16;i++) conditioning_data[i*32+:32]=$urandom;
-        write_sw_trng_data(conditioning_data); trng_write(TRNG_COND_DEBUG_MODE,debug_mode); wait_clk(8);
-        if (`TRNG_RING_HIE.conditioning_random_number_debug_mode !== debug_mode) `uvm_fatal("TRNG_PATH","Conditioning mode mismatch")
-        if (`TRNG_RING_HIE.trng_data_sel !== 1'b0) `uvm_fatal("TRNG_PATH","Raw data selection not enabled")
-        seen_valid=0; seen_req=0;
-        fork begin
-            fork
-                begin request_conditioning(); wait_conditioning_finish(); wait_clk(2); end
-                begin
-                    forever begin
-                        @(posedge `TRNG_RING_HIE.clk);
-                        if (`TRNG_RING_HIE.conditioning_valid === 1'b1) begin
-                            seen_valid=1; expected=debug_mode?conditioning_data:`TRNG_RING_HIE.trng_data[511:0];
-                            if (`TRNG_RING_HIE.trng_data_select !== expected) `uvm_error("TRNG_PATH","Conditioning input mismatch")
-                        end
-                        if (`TRNG_RING_HIE.trng_req === 1'b1) begin
-                            seen_req=1; snapshot=`TRNG_RING_HIE.trng_data0;
-                            @(negedge `TRNG_RING_HIE.clk);
-                            if (`TRNG_RING_HIE.trng_data !== snapshot) `uvm_error("TRNG_PATH","Raw snapshot mismatch")
-                        end
-                    end
-                end
-            join_any
-            disable fork;
-        end join
-        if (!seen_req || !seen_valid) `uvm_error("TRNG_PATH","Request or conditioning valid not observed")
-        read_conditioning_result(conditioning_result); clear_conditioning_finish(); wait_clk(3); check_status(1,0,"Clear conditioning finish");
-        trng_write(TRNG_COND_DEBUG_MODE,0);
-    endtask
-    task test_sampling_combined();
-        bit [7:0] divs[9]='{8'h00,8'h01,8'h02,8'h04,8'h08,8'h10,8'h20,8'h40,8'h80};
-        bit [15:0] rate;
-        repeat(3) begin
-            rate=$urandom_range(63,1); prepare_sampling(rate,1,divs[$urandom_range(8,0)]); check_sampling_data(1,rate);
-        end
-    endtask
-
-    task run_sampling_tc(input int tc);
-        fork begin
-            fork
-                begin run_tc(tc); end
-                begin #20ms; `uvm_fatal("TRNG_SAMPLE","New TC watchdog timeout") end
-            join_any
-            disable fork;
-        end join
-    endtask
-
-    task run_tc(input int tc);
-        `uvm_info("TRNG_CASE",$sformatf("TC%0d START",tc),UVM_LOW)
-        case(tc)
-            1: test_health_normal();
-            2: test_start_rep_one_error();
-            3: test_start_rep_zero_error();
-            4: test_start_adaptive_error();
-            5: test_rep_one_error();
-            6: test_rep_zero_error();
-            7: test_adaptive_error();
-            8: test_conditioning();
-            9: test_recovery();
-            10: test_clear_fail();
-            11: test_clear_start();
-            12: test_clear_cond();
-            13: test_sw_reset();
-            14: test_start_threshold();
-            15: test_rep_boundary(1);
-            16: test_rep_boundary(0);
-            17: begin test_rep_boundary(1,1); test_rep_boundary(0,1); end
-            18: test_adapt_boundary(1);
-            19: test_adapt_boundary(0);
-            20: test_adapt_value();
-            21: test_fsm();
-            22: test_figa_enable();
-            23: test_health_capture();
-            24: test_health_reload();
-            25: test_block_health();
-            26: test_block_debug();
-            27: test_block_fsm();
-            28: test_runtime_normal();
-            // NEW
-            29: test_sampling_default();
-            30: test_sampling_random();
-            31: test_sampling_boundary();
-            32: test_sampling_capture();
-            33: test_sampling_hold();
-            34: test_sampling_figa();
-            35: test_sampling_reset();
-            36: test_sampling_mapping();
-            37: test_conditioning_path(0);
-            38: test_conditioning_path(1);
-            39: test_sampling_combined();
-            default: `uvm_fatal("TRNG_CASE",$sformatf("Invalid TC=%0d",tc))
-        endcase
-        if (tc>=29 && tc<=39) release_sampling_otp(); // NEW
-        `uvm_info("TRNG_CASE",$sformatf("TC%0d END",tc),UVM_LOW)
-    endtask
-
-    virtual task run_phase(uvm_phase phase);
-        super.run_phase(phase);
-        phase.raise_objection(this);
-        mcu_test_preset(); build_test_pattern();
-        void'($value$plusargs("TRNG_TC=%d",tc_sel));
-        if (tc_sel==0) for (int tc=1;tc<=39;tc++) begin if(tc<=28) run_tc(tc); else run_sampling_tc(tc); end // MODIFY
-        else if (tc_sel==100) for (int tc=29;tc<=39;tc++) run_sampling_tc(tc); // NEW: sampling group
-        else if (tc_sel>=29 && tc_sel<=39) run_sampling_tc(tc_sel);
-        else run_tc(tc_sel);
-        prepare_case(0);
-        phase.drop_objection(this);
-    endtask
-endclass
-
-`undef TRNG_RING_HIE
-
