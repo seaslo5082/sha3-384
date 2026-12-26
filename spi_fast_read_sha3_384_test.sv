@@ -16,8 +16,10 @@ virtual task i2c_allow_list_config(
         if (i_entry_array[i] == null)
             `uvm_fatal(get_type_name(), $sformatf("Null entry[%0d]", i))
         if ($isunknown({i_entry_array[i].start_addr, i_entry_array[i].end_addr}) ||
-            i_entry_array[i].start_addr[1:0] != 2'b00 || // MODIFY: First byte of a word.
-            i_entry_array[i].end_addr[1:0] != 2'b11 || // MODIFY: Last byte, inclusive.
+            // MODIFY: Only I2C32 requires whole words. I2C16 accepts any inclusive byte range.
+            (m_host_top_cfg.i2c_32bit_addr_mode &&
+             (i_entry_array[i].start_addr[1:0] != 2'b00 ||
+              i_entry_array[i].end_addr[1:0]   != 2'b11)) ||
             i_entry_array[i].start_addr > i_entry_array[i].end_addr)
             `uvm_fatal(get_type_name(), $sformatf("Invalid entry[%0d] START=%08h END=%08h",
                 i, i_entry_array[i].start_addr, i_entry_array[i].end_addr))
@@ -79,7 +81,6 @@ virtual task i2c_allow_list_config(
     end
     `uvm_info(get_type_name(), $sformatf("Allow-list readback PASS count=%0d", i_num_entries), UVM_LOW)
 endtask : i2c_allow_list_config
-
 
 // Checks I2C read/write permissions for TCON and other Host regions, allow-list boundaries, and locking. Start at case (tc) in run_phase.
 class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
@@ -203,7 +204,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
 
         case (tc)
             1: check_allow_test_entry_access(dev32);
-            // Single accesses share one allow list.
+            // MODIFY: Program separate I2C32 and I2C16 lists.
             2: check_list_access(dev32);
             // Draw one burst pattern, length and address mode.
             3: begin
@@ -602,7 +603,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
             if (programmed_entries[i] == null) begin
                 programmed_entries[i] = new();
                 programmed_entries[i].start_addr = I2C_ALLOW_FILL_BASE + 4 * i;
-                programmed_entries[i].end_addr = programmed_entries[i].start_addr + 32'd3; // MODIFY
+                programmed_entries[i].end_addr = programmed_entries[i].start_addr + 32'd3;
             end
         end
 
@@ -636,21 +637,21 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         entries = new[2];
         entries[0] = new();
         entries[0].start_addr = {tcon_probe[tcon_indices[0]][31:2], 2'b00};
-        entries[0].end_addr = entries[0].start_addr + 32'd3; // MODIFY
+        entries[0].end_addr = entries[0].start_addr + 32'd3;
         entries[1] = new();
         entries[1].start_addr = {non_tcon_probe[non_tcon_indices[0]][31:2], 2'b00};
-        entries[1].end_addr = entries[1].start_addr + 32'd3; // MODIFY
+        entries[1].end_addr = entries[1].start_addr + 32'd3;
         program_random_allow_list_slots(2, entries);
 
         force_eff_mcu_debug_en(1'b0);
         for (int i = 0; i < 2; i++) begin
             addr = tcon_probe[tcon_indices[i]];
-            hit = is_in_allow_list(addr, entries.size(), entries); // MODIFY: Inclusive byte range.
+            hit = is_in_allow_list(addr, entries.size(), entries);
             check_single_probe(dev32, addr, 1'b0, hit,
                                hit ? "TC2 I2C32 TCON HIT DEBUG=0" : "TC2 I2C32 TCON MISS DEBUG=0");
             addr = non_tcon_probe[non_tcon_indices[i]];
             use_amba = (non_tcon_indices[i] != MCU_CTRL_REG);
-            hit = is_in_allow_list(addr, entries.size(), entries); // MODIFY: Inclusive byte range.
+            hit = is_in_allow_list(addr, entries.size(), entries);
             check_single_probe(dev32, addr, use_amba, hit,
                                hit ? "TC2 I2C32 non-TCON HIT DEBUG=0" : "TC2 I2C32 non-TCON MISS DEBUG=0");
         end
@@ -661,10 +662,17 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                            non_tcon_indices[1] != MCU_CTRL_REG, 1'b1, "TC2 I2C32 non-TCON MISS DEBUG=1");
 
         set_i2c_16bit_mode(dev16);
+        // MODIFY: Guarantee a single-byte I2C16 entry in a random slot.
+        // Preserve the full 0x1000 prefix when programming the MCU registers.
+        entries = new[1];
+        entries[0] = new();
+        entries[0].start_addr = tcon_probe[tcon_indices[0]];
+        entries[0].end_addr   = entries[0].start_addr;
+        program_random_allow_list_slots(2, entries);
         force_eff_mcu_debug_en(1'b0);
         for (int i = 0; i < 2; i++) begin
             addr = tcon_probe[tcon_indices[i]];
-            hit = is_in_allow_list(addr, entries.size(), entries); // MODIFY: Inclusive byte range.
+            hit = is_in_allow_list(addr, entries.size(), entries);
             check_single_probe(dev16, addr, 1'b0, hit,
                                hit ? "TC2 I2C16 TCON HIT DEBUG=0" : "TC2 I2C16 TCON MISS DEBUG=0");
         end
@@ -833,7 +841,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         return addr; // Program and compare the full byte address.
     endfunction
 
-    // MODIFY: START is the first byte and END the last byte of whole words.
+    // MODIFY: Generate inclusive byte ranges or whole words according to the mode.
     local task build_burst_allow_list(
         input burst_pattern_e pattern, input logic [31:0] burst_addr,
         input int unit_count, input bit word_mode, output address_list_entry entries[]
@@ -862,7 +870,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
                 if (dummy_addr >= list_base && dummy_addr < list_base + unit_count * unit_bytes)
                     dummy_addr = tc3_allow_list_addr(32'h1000_5200, word_mode);
                 entries[0].start_addr = dummy_addr;
-                entries[0].end_addr = dummy_addr + 32'd3; // MODIFY
+                entries[0].end_addr = dummy_addr + (unit_bytes - 1); // MODIFY
                 return;
             end
             BURST_OVERLAP: begin
@@ -881,10 +889,10 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         endcase
 
         entries[0].start_addr = list_base + first_allowed * unit_bytes;
-        entries[0].end_addr = list_base + last_allowed * unit_bytes + 32'd3; // MODIFY
+        entries[0].end_addr = list_base + (last_allowed + 1) * unit_bytes - 1; // MODIFY: Inclusive END.
         if (second_start >= 0) begin
             entries[1].start_addr = list_base + second_start * unit_bytes;
-            entries[1].end_addr = list_base + unit_count * unit_bytes - 1; // MODIFY
+            entries[1].end_addr = list_base + unit_count * unit_bytes - 1;
             entries.shuffle();
         end
     endtask
@@ -902,7 +910,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
 
         // Randomize byte length, then derive the word count from the selected start.
         pattern = burst_pattern_e'($urandom_range(int'(BURST_BLOCK_ALLOW_BLOCK), 0));
-        word_mode = 1'b1; // Protection granularity only. Keep the wire address unchanged.
+        word_mode = (addr_bits == 32); // MODIFY: I2C16 uses bytes, I2C32 uses words.
         max_len = (addr_bits == 32) ? MAX_I2C32_BURST_BYTES : MAX_I2C16_BURST_BYTES;
         case (pattern)
             BURST_GAP: min_units = word_mode ? 3 : 6;
@@ -949,7 +957,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         // Compare each data byte, using the inclusive bounds in both modes.
         foreach (before_data[i]) begin
             addr = burst_addr + i;
-            match_addr = addr; // MODIFY: Compare each byte with the inclusive range.
+            match_addr = addr;
             hit = is_in_allow_list(match_addr, entries.size(), entries);
             expected = hit ? payload[i] : before_data[i];
             mcu_reg_rd_host(addr[31:8], addr[7:0], mcu_rdata);
@@ -979,7 +987,7 @@ class i2c_rw_tcon_page_access_block_and_lock_test extends host_i2c_base_test;
         foreach (entries[i]) begin
             entries[i] = new();
             entries[i].start_addr = 32'h1000_0D10 + 8*i;
-            entries[i].end_addr = entries[i].start_addr + 32'd3; // MODIFY
+            entries[i].end_addr = entries[i].start_addr + 32'd3;
         end
         i2c_allow_list_config(entries.size(), entries);
         verify_multi_allow_list_lock();
